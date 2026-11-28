@@ -131,6 +131,28 @@ describe('published dev ports bind loopback', () => {
     expect(finding.message).toContain(`'127.0.0.1:\${PORT:-5432}:5432'`)
   })
 
+  it('refuses a merge-key expansion bomb quickly, with a clear message', () => {
+    let source = 'a0: &a0 {x: 1}\n'
+    for (let depth = 1; depth <= 25; depth++)
+      source += `a${depth}: &a${depth}\n  <<: [*a${depth - 1}, *a${depth - 1}]\n`
+    source += 'services:\n  db:\n    <<: *a25\n    image: postgres\n    ports: ["5432:5432"]\n'
+    const started = Date.now()
+    const findings = analyzeCompose(source)
+    expect(Date.now() - started).toBeLessThan(2000)
+    expect(findings).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        check: DEV_SERVICE_PORTS_CHECK,
+        message: expect.stringContaining('expand to more than 10000 nodes'),
+      }),
+    ])
+  })
+
+  it('still reads ordinary anchors and merges', () => {
+    const source = 'x: &base\n  image: postgres:16\nservices:\n  a:\n    <<: *base\n  b:\n    <<: [*base]\n'
+    expect(analyzeCompose(source, { postgres: { major: 16 } })).toEqual([])
+  })
+
   it('reports an unparseable compose file rather than skipping it', () => {
     const [finding] = analyzeCompose('services:\n  app: [\n')
     expect(finding).toMatchObject({ severity: 'error', check: DEV_SERVICE_PORTS_CHECK })
@@ -139,7 +161,7 @@ describe('published dev ports bind loopback', () => {
 })
 
 describe('Postgres and Redis images are pinned to a major', () => {
-  it('reports a missing tag, latest and a floating tag, in compose, CI services and pre-pull steps', () => {
+  it('reports a missing tag, latest and a floating tag, in compose, CI services and run steps', () => {
     const found = errors(analyzeFixture('unpinned'), SERVICE_IMAGE_PINS_CHECK).map(
       ({ file, line }) => `${file}:${line}`,
     )
@@ -162,8 +184,8 @@ describe('Postgres and Redis images are pinned to a major', () => {
       'service "vector": pgvector/pgvector:0.8.0\'s tag "0.8.0" names no Postgres major, so it moves to each new major as it ships. Pin it: pgvector/pgvector:pg16.',
       'service "redis": redis:alpine\'s tag "alpine" names no Redis major, so it moves to each new major as it ships. Pin it: redis:7.2-alpine.',
       'job "test" service "postgres": postgres:latest uses latest, which moves to each new major as it ships. Pin the Postgres major: postgres:16.',
-      'job "test" service "cache": valkey/valkey has no tag, so it pulls latest. Pin the Redis major: valkey/valkey:7.2.',
-      'job "test" pre-pull step: redis has no tag, so it pulls latest. Pin the Redis major: redis:7.2.',
+      'job "test" service "cache": valkey/valkey has no tag, so it pulls latest. Pin the Redis major: valkey/valkey:<major>.<minor>.',
+      'job "test" run step: redis has no tag, so it pulls latest. Pin the Redis major: redis:7.2.',
     ])
   })
 
@@ -185,7 +207,7 @@ describe('Postgres and Redis images are pinned to a major', () => {
 
   it.each([
     ['postgres@sha256:abc123', 'a digest alone does not say which major it is'],
-    ['postgres:${PG_TAG}', 'takes its tag from a variable with no default'],
+    ['postgres:${PG_TAG}', 'takes its tag from a value that is not set here'],
     ['postgres:alpine', 'names no Postgres major'],
     ['timescale/timescaledb:latest', 'uses latest'],
   ])('reports %s', (image, reason) => {
@@ -193,12 +215,114 @@ describe('Postgres and Redis images are pinned to a major', () => {
     expect(finding.message).toContain(reason)
   })
 
-  it('reports a CI image set by an expression, which cannot be checked', () => {
-    const findings = analyzeDevServices({
-      compose: [],
-      workflows: [workflow('jobs:\n  t:\n    services:\n      db:\n        image: postgres:${{ matrix.pg }}\n')],
+  const ciImages = (source: string, production?: ProductionVersions) =>
+    analyzeDevServices({ compose: [], workflows: [workflow(source)], production }).filter(
+      (finding) => finding.severity === 'error',
+    )
+
+  it('resolves matrix values written in the same workflow, checking each one', () => {
+    const source = [
+      'jobs:',
+      '  t:',
+      '    strategy:',
+      '      matrix:',
+      '        pg: [16, 17]',
+      '        include:',
+      '          - pg: latest',
+      '    services:',
+      '      db:',
+      '        image: postgres:${{ matrix.pg }}',
+      '',
+    ].join('\n')
+    expect(ciImages(source, { postgres: { major: 16 } }).map((finding) => finding.message)).toEqual([
+      'job "t" service "db": postgres:latest (from postgres:${{ matrix.pg }}) uses latest, which moves to each new major as it ships. Pin the Postgres major: postgres:16.',
+      'job "t" service "db" runs Postgres 17 (postgres:17 (from postgres:${{ matrix.pg }})), but production runs Postgres 16. Pin 16 so local and CI match production.',
+    ])
+  })
+
+  it('resolves a whole image from the matrix or from job and workflow env', () => {
+    const source = [
+      'env:',
+      '  DB_IMAGE: postgres',
+      'jobs:',
+      '  t:',
+      '    env:',
+      '      CACHE_IMAGE: redis:alpine',
+      '    strategy:',
+      '      matrix:',
+      '        img: [postgres:16, postgres:15]',
+      '    services:',
+      '      a:',
+      '        image: ${{ matrix.img }}',
+      '      b:',
+      '        image: ${{ env.DB_IMAGE }}',
+      '      c:',
+      '        image: ${{ env.CACHE_IMAGE }}',
+      '',
+    ].join('\n')
+    expect(ciImages(source, { postgres: { major: 16 } }).map((finding) => finding.line)).toEqual([14, 16, 12])
+  })
+
+  it.each([
+    ['${{ matrix.img }}', 'no matrix at all'],
+    ['${{ env.MISSING }}', 'env never set'],
+    ['${{ inputs.image }}', 'a context doctor does not read'],
+    ['postgres:${{ matrix.pg }}', 'a matrix without that key'],
+    ['${{ fromJSON(needs.setup.outputs.images)[0] }}', 'a function call'],
+  ])('fails an image it cannot resolve (%s: %s), rather than passing it', (image) => {
+    const source = `jobs:\n  t:\n    strategy:\n      matrix:\n        other: [1]\n    services:\n      db:\n        image: ${image}\n`
+    const [finding] = ciImages(source)
+    expect(finding).toMatchObject({ check: SERVICE_IMAGE_PINS_CHECK, line: 8 })
+    expect(finding.message).toContain('not set here')
+    expect(finding.message).toContain(image)
+    expect(finding.message).not.toContain('<unset>')
+  })
+
+  it('checks job container images and docker run and create lines', () => {
+    const source = [
+      'jobs:',
+      '  a:',
+      '    container: postgres:15',
+      '  b:',
+      '    container:',
+      '      image: redis:alpine',
+      '    steps:',
+      '      - run: docker run -d --name db -p 127.0.0.1:5432:5432 postgres:14',
+      '      - run: |',
+      '          docker create redis:6',
+      '          docker run --rm postgres:${{ inputs.pg }} psql --version',
+      '',
+    ].join('\n')
+    const findings = ciImages(source, { postgres: { major: 16 }, redis: { major: 7, minor: 2 } })
+    expect(findings.map(({ line, message }) => `${line} ${message.split(':')[0]}`)).toEqual([
+      '6 job "b" container',
+      '11 job "b" run step',
+      '3 job "a" container runs Postgres 15 (postgres',
+      '8 job "b" run step runs Postgres 14 (postgres',
+      '10 job "b" run step runs Redis 6 (redis',
+    ])
+  })
+
+  it('fails a compose image named by a variable with no default, and uses the default when there is one', () => {
+    const findings = analyzeCompose(
+      'services:\n  a:\n    image: ${PG_IMAGE}\n  b:\n    image: ${PG_IMAGE:-postgres:16}\n  c:\n    image: ${CACHE:-redis}:alpine\n',
+    )
+    expect(errors(findings, SERVICE_IMAGE_PINS_CHECK).map(({ line, message }) => [line, message])).toEqual([
+      [
+        3,
+        'service "a": ${PG_IMAGE} takes its image name from a value that is not set here, so doctor cannot tell what it runs. Give it a default or write the image literally.',
+      ],
+      [7, expect.stringContaining('redis:alpine (from ${CACHE:-redis}:alpine)\'s tag "alpine" names no Redis major')],
+    ])
+  })
+
+  it('suggests a readable pin for a tag taken from an unset variable', () => {
+    const [finding] = analyzeCompose('services:\n  db:\n    image: postgres:${PG_VERSION}\n', {
+      postgres: { major: 16 },
     })
-    expect(errors(findings, SERVICE_IMAGE_PINS_CHECK)[0].message).toContain('is set by an expression')
+    expect(finding.message).toBe(
+      'service "db": postgres:${PG_VERSION} takes its tag from a value that is not set here, so doctor cannot tell which major it runs. Pin the Postgres major: postgres:16.',
+    )
   })
 
   it('ignores images that are not Postgres or Redis, and words in scripts that are not images', () => {
@@ -228,7 +352,7 @@ describe('local and CI run the same major', () => {
           'job "e2e" service "postgres" runs Postgres 17 (mirror.gcr.io/library/postgres:17), but service "postgres" ' +
           '(.dev/docker-compose.yml:3) runs 16. Local and CI must run the same major — the one production runs.',
       },
-      { line: 15, message: expect.stringContaining('job "schema" pre-pull step runs Postgres 15 (postgres:15)') },
+      { line: 15, message: expect.stringContaining('job "schema" run step runs Postgres 15 (postgres:15)') },
       { line: 10, message: expect.stringContaining('runs Redis 8 (mirror.gcr.io/library/redis:8-alpine)') },
     ])
   })
@@ -301,11 +425,27 @@ describe('pins match recorded production versions', () => {
 
   it('compares Redis by major when production records only the major', () => {
     const findings = analyzeDevServices({
-      compose: [compose('services:\n  a:\n    image: redis:7.4\n  b:\n    image: valkey/valkey:8\n')],
+      compose: [compose('services:\n  a:\n    image: redis:7.4\n  b:\n    image: redis:8\n')],
       workflows: [],
       production: { redis: { major: 7 } },
     })
     expect(errors(findings, SERVICE_IMAGE_VERSIONS_CHECK).map((finding) => finding.line)).toEqual([5])
+  })
+
+  it('reports Valkey as an advisory instead of comparing it with Redis', () => {
+    const findings = analyzeDevServices({
+      compose: [compose('services:\n  cache:\n    image: valkey/valkey:8.1\n')],
+      workflows: [workflow('jobs:\n  t:\n    services:\n      redis:\n        image: redis:7.2\n')],
+      production: { redis: { major: 7, minor: 2 } },
+    })
+    expect(findings).toEqual([
+      expect.objectContaining({
+        severity: 'warning',
+        check: SERVICE_IMAGE_VERSIONS_CHECK,
+        line: 3,
+        message: expect.stringContaining('Valkey versions do not track Redis versions'),
+      }),
+    ])
   })
 })
 
@@ -332,6 +472,10 @@ describe('readProductionVersions', () => {
     expect(readProductionVersions(repo({ production: { postgres: 16, redis: '7.2' } }))).toEqual({
       versions: { postgres: { major: 16 }, redis: { major: 7, minor: 2 } },
     })
+    expect(readProductionVersions(repo({ production: { redis: '8.0' } })).versions.redis).toEqual({
+      major: 8,
+      minor: 0,
+    })
     expect(readProductionVersions(repo({ production: { postgres: '16.4', redis: 7 } }))).toEqual({
       versions: { postgres: { major: 16, minor: 4 }, redis: { major: 7 } },
     })
@@ -346,6 +490,8 @@ describe('readProductionVersions', () => {
     [{ production: { postgress: 16 } }, 'unknown key "postgress"'],
     [{ production: { postgres: 'latest' } }, 'postgres must be a version such as 16, not "latest"'],
     [{ production: { redis: null } }, 'redis must be a version such as "7.2", not null'],
+    ['{ "production": { "redis": 8.0 } }', 'redis 8.0 is a JSON number, which loses its minor'],
+    ['{ "production": { "redis": 7.2 } }', 'write it as a string such as "8.2"'],
     ['{ not json', 'is not valid JSON'],
   ])('rejects %j', (config, problem) => {
     expect(readProductionVersions(repo(config)).invalid).toContain(problem)

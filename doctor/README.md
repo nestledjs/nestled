@@ -88,9 +88,14 @@ full baseline refresh for initial adoption; review the whole diff before committ
 
 Doctor reads the dev compose files — `.dev/docker-compose*.yml` / `.dev/compose*.yml`, plus the
 root `compose.yaml` / `docker-compose.yml` files a bare `docker compose up` loads and their
-`.override` / `.dev` / `.local` variants — and the `services:` and image pre-pull steps of
-`.github/workflows/*.yml`. Every service and every profile is checked; aliases and `<<` merge keys
-are followed, and `${VAR:-default}` resolves to its default.
+`.override` / `.dev` / `.local` variants — and, in `.github/workflows/*.yml`, each job's `services:`
+images, its `container:` image, and images named in `docker pull|tag|run|create` lines of `run:`
+steps. Every service and every profile is checked; aliases and `<<` merge keys are followed (a file
+whose merges expand past 10,000 nodes is refused), and compose `${VAR:-default}` resolves to its
+default. In workflows, `${{ matrix.X }}` expands to each value the job's matrix writes literally
+(including `include` entries) and `${{ env.X }}` resolves from job, then workflow, `env`. An image
+or tag that does not resolve — `${PG_IMAGE}` with no default, `${{ inputs.image }}`, a matrix key
+that is not there — fails as unresolved rather than passing.
 
 | check                    | severity | rule                                                                                                                                                                                                                                                                                                  |
 | ------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -111,5 +116,10 @@ Record what production runs in `.nestled-updates/doctor.config.json`:
 Read Postgres from `SHOW server_version` and Redis from `redis_version` in `INFO server` on the
 production instance. Postgres is compared by major. Redis is compared by major, and also by minor
 when one is recorded: with `"redis": "7.2"`, `redis:7.4` and `redis:7` (which floats across 7.x)
-both fail. Write Redis as a string, since the JSON number `7.10` reads as `7.1`. Unknown keys and
-unreadable values are rejected, not ignored.
+both fail. Write a Redis major.minor as a string (`"8.2"`): JSON reads `8.0` as `8` and `7.10` as `7.1`, so a
+Redis number with a decimal point is rejected. A whole number (`8`) records the major only. Unknown
+keys and unreadable values are rejected, not ignored.
+
+Valkey (`valkey/valkey`) must be pinned like Redis, but its versions do not track Redis versions, so
+it is never compared with Redis pins or a recorded Redis production version; doctor reports each
+Valkey image as a warning to check by hand instead.
