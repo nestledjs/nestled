@@ -80,6 +80,8 @@ export const discoverDevServiceSources = (
   return { compose, workflows }
 }
 
+const REDIS_DECIMAL_NUMBER = /"redis"\s*:\s*(-?\d+\.\d[\d.eE+-]*)/
+
 const VERSION_PATTERN = /^(\d+)(?:\.(\d+))?(?:\.\d+)*$/
 
 const parseRecordedVersion = (value: unknown): EngineVersion | undefined => {
@@ -103,8 +105,9 @@ export const readProductionVersions = (root = process.cwd()): ProductionVersions
   if (!existsSync(configPath)) return { versions: {} }
 
   let parsed: unknown
+  const text = readFileSync(configPath, 'utf8')
   try {
-    parsed = JSON.parse(readFileSync(configPath, 'utf8'))
+    parsed = JSON.parse(text)
   } catch {
     return { versions: {}, invalid: `${PRODUCTION_VERSIONS_PATH} is not valid JSON` }
   }
@@ -123,6 +126,16 @@ export const readProductionVersions = (root = process.cwd()): ProductionVersions
       problems.push(`unknown key "${key}" (expected "postgres" or "redis")`)
       continue
     }
+    // JSON reads 8.0 as 8 and 7.10 as 7.1, so a Redis minor survives only as a string. The parsed value
+    // cannot tell 8 from 8.0, so look at what was written.
+    if (key === 'redis' && typeof value === 'number' && (!Number.isInteger(value) || REDIS_DECIMAL_NUMBER.test(text))) {
+      problems.push(
+        `redis ${
+          text.match(REDIS_DECIMAL_NUMBER)?.[1] ?? value
+        } is a JSON number, which loses its minor; write it as a string such as "8.2", or a whole number for the major only`,
+      )
+      continue
+    }
     const version = parseRecordedVersion(value)
     if (version) versions[key] = version
     else
@@ -138,10 +151,45 @@ export const readProductionVersions = (root = process.cwd()): ProductionVersions
 
 type Yaml = { doc: Document; lines: LineCounter; path: string }
 
+/**
+ * Nodes a document expands to once every alias and `<<` merge is followed, capped just past the limit.
+ * Repeated merges compound (`<<: [*a, *a]` nested 25 deep is 2^25 nodes), and the traversal below
+ * follows them as compose does, so an expansion this large is refused up front instead of hanging.
+ */
+export const MAX_YAML_EXPANSION = 10_000
+
+const expandedSize = (doc: Document): number => {
+  const sizes = new Map<unknown, number>()
+  const size = (current: unknown): number => {
+    const node = isAlias(current) ? current.resolve(doc) : current
+    if (!isMap(node) && !isSeq(node)) return 1
+    const known = sizes.get(node)
+    if (known !== undefined) return known
+    sizes.set(node, MAX_YAML_EXPANSION + 1) // an alias cycle counts as over the limit
+    let total = 1
+    for (const item of node.items as unknown[]) {
+      if (isMap(node)) {
+        const pair = item as { key: unknown; value: unknown }
+        const sources = isMergeKey(pair.key) && isSeq(pair.value) ? pair.value.items : [pair.value]
+        for (const source of sources) total += size(source)
+      } else {
+        total += size(item)
+      }
+      if (total > MAX_YAML_EXPANSION) break
+    }
+    sizes.set(node, Math.min(total, MAX_YAML_EXPANSION + 1))
+    return sizes.get(node) as number
+  }
+  return size(doc.contents)
+}
+
 const parseYaml = (file: ServiceSourceFile): Yaml | string => {
   const lines = new LineCounter()
   const doc = parseDocument(file.source, { lineCounter: lines, merge: true, uniqueKeys: false })
   if (doc.errors.length > 0) return doc.errors[0].message.split('\n')[0]
+  if (expandedSize(doc) > MAX_YAML_EXPANSION) {
+    return `its aliases and << merge keys expand to more than ${MAX_YAML_EXPANSION} nodes. Repeated or deeply nested merges multiply; merge each anchor once`
+  }
   return { doc, lines, path: file.path }
 }
 
@@ -318,7 +366,10 @@ const checkComposePorts = (yaml: Yaml, findings: DevServiceFinding[]) => {
 // 2–4. Image pins.
 
 type ImageUse = {
-  engine: Engine
+  /** Absent for an image whose name is unresolved, so it cannot be told apart from any other image. */
+  engine?: Engine
+  /** Valkey versions do not track Redis versions, so a Valkey image is never compared with Redis. */
+  valkey?: boolean
   image: string
   origin: 'compose' | 'ci'
   where: string
@@ -327,6 +378,8 @@ type ImageUse = {
   version?: EngineVersion
   problem?: string
 }
+
+type ImageContext = Pick<ImageUse, 'origin' | 'where' | 'file' | 'line'>
 
 type ImageRef = { repository: string; basename: string; tag?: string; digest?: string }
 
@@ -366,38 +419,42 @@ const exampleTag = (engine: Engine, ref: ImageRef, production?: EngineVersion): 
     ? '<major>'
     : '<major>.<minor>'
   if (EXTENSION_VERSIONED_IMAGES.has(ref.basename)) return `${ref.repository}:pg${production?.major ?? '<major>'}`
-  const variant = ref.tag && !/^latest$/i.test(ref.tag) && !/^\d/.test(ref.tag) ? `-${ref.tag}` : ''
-  return `${ref.repository}:${version}${variant}`
+  const tag = ref.tag ?? ''
+  const keepsVariant = tag && !/^latest$/i.test(tag) && !/^\d/.test(tag) && !tag.includes(UNRESOLVED)
+  return `${ref.repository}:${version}${keepsVariant ? `-${tag}` : ''}`
 }
 
-/** An image use, or undefined when the image is not a Postgres or Redis image. */
+/**
+ * An image use for a resolved image string, or undefined when it is not a Postgres or Redis image.
+ * `written` is the image as the file spells it, for messages, when it differs from `resolved`.
+ */
 const imageUse = (
-  raw: string,
-  context: Omit<ImageUse, 'engine' | 'image' | 'version' | 'problem'>,
+  resolved: string,
+  context: ImageContext,
   production: ProductionVersions,
+  written = resolved,
 ): ImageUse | undefined => {
-  const image = raw.trim()
-  if (image.includes('${{')) {
-    // An expression is unresolvable here, so only report it when its literal part is a database image.
-    const ref = parseImageRef(image.replace(/\$\{\{[^}]*\}\}/g, ''))
-    const engine = engineOf(ref.basename)
-    if (!engine) return undefined
+  const image = written === resolved || resolved.includes(UNRESOLVED) ? written : `${resolved} (from ${written})`
+  const ref = parseImageRef(resolved)
+  if (ref.repository.includes(UNRESOLVED)) {
     return {
       ...context,
-      engine,
       image,
-      problem: `${image} is set by an expression, so its ${ENGINE_LABEL[engine]} version cannot be checked. Write the image tag literally.`,
+      problem: `${written} takes its image name from a value that is not set here, so doctor cannot tell what it runs. Give it a default or write the image literally.`,
     }
   }
-  const resolved = context.origin === 'compose' ? interpolate(image) : image
-  const ref = parseImageRef(resolved)
   const engine = engineOf(ref.basename)
   if (!engine) return undefined
-  const use: ImageUse = { ...context, engine, image }
-  const example = exampleTag(engine, ref, production[engine])
+  const use: ImageUse = { ...context, engine, image, valkey: ref.basename === 'valkey' }
+  const example = exampleTag(engine, ref, use.valkey ? undefined : production[engine])
   if (ref.tag === undefined || ref.tag.includes(UNRESOLVED)) {
-    const reason = ref.tag === undefined ? 'has no tag' : 'takes its tag from a variable with no default'
-    const pinned = ref.digest ? ', and a digest alone does not say which major it is' : ', so it pulls latest'
+    const unresolved = ref.tag !== undefined
+    const reason = unresolved ? 'takes its tag from a value that is not set here' : 'has no tag'
+    const pinned = unresolved
+      ? ', so doctor cannot tell which major it runs'
+      : ref.digest
+      ? ', and a digest alone does not say which major it is'
+      : ', so it pulls latest'
     use.problem = `${image} ${reason}${pinned}. Pin the ${ENGINE_LABEL[engine]} major: ${example}.`
   } else {
     use.version = versionFromTag(ref.basename, ref.tag)
@@ -413,43 +470,135 @@ const imageUse = (
 const composeImages = (yaml: Yaml, production: ProductionVersions): ImageUse[] =>
   entries(yaml, lookup(yaml, yaml.doc.contents, 'services')).flatMap(([service, definition]) => {
     const node = lookup(yaml, definition, 'image')
-    const image = scalarText(yaml, node)
+    const image = scalarText(yaml, node)?.trim()
     if (!image) return []
-    const context = {
-      origin: 'compose' as const,
+    const context: ImageContext = {
+      origin: 'compose',
       where: `service "${service}"`,
       file: yaml.path,
       line: lineOf(yaml, node),
     }
-    return imageUse(image, context, production) ?? []
+    return imageUse(interpolate(image), context, production, image) ?? []
   })
 
-// A step that pulls or tags images names them in its script. A token counts when it carries an
-// explicit tag (`postgres:16`, `redis:alpine`), or directly follows `pull` — never a bare word such as a
-// container name, `redis-cli`, or a URL.
-const PULL_STEP_PATTERN = /\bdocker\b[^\n]*\b(?:pull|tag)\b/
+// ---------------------------------------------------------------------------------------------------
+// GitHub expressions. `${{ matrix.X }}` and `${{ env.X }}` resolve when the same workflow writes the
+// value literally: a matrix key expands to each of its values (and its `include` entries), and env
+// comes from the job, falling back to the workflow. Anything else is unresolved — it is reported, not
+// passed, because an image doctor cannot read is an image doctor cannot vouch for.
+
+type ExpressionScope = { matrix: Map<string, string[]>; env: Map<string, string> }
+
+const EXPRESSION = /\$\{\{\s*([^}]*?)\s*\}\}/g
+const MAX_EXPANSIONS = 64
+
+const literalMap = (yaml: Yaml, node: unknown): Map<string, string> => {
+  const values = new Map<string, string>()
+  for (const [key, value] of entries(yaml, node)) {
+    const text = scalarText(yaml, value)
+    if (text !== undefined && !text.includes('${{')) values.set(key, text)
+  }
+  return values
+}
+
+const matrixValues = (yaml: Yaml, matrixNode: unknown): Map<string, string[]> => {
+  const values = new Map<string, string[]>()
+  const add = (key: string, value: unknown) => {
+    const text = scalarText(yaml, value)
+    if (text === undefined || text.includes('${{')) return
+    values.set(key, [...new Set([...(values.get(key) ?? []), text])])
+  }
+  for (const [key, value] of entries(yaml, matrixNode)) {
+    if (key === 'exclude') continue
+    const list = deref(yaml, value)
+    if (key === 'include') {
+      if (isSeq(list))
+        for (const item of list.items) for (const [field, entry] of entries(yaml, item)) add(field, entry)
+    } else if (isSeq(list)) {
+      for (const item of list.items) add(key, item)
+    }
+  }
+  return values
+}
+
+const jobScope = (yaml: Yaml, job: unknown): ExpressionScope => ({
+  matrix: matrixValues(yaml, lookup(yaml, lookup(yaml, job, 'strategy'), 'matrix')),
+  env: new Map([
+    ...literalMap(yaml, lookup(yaml, yaml.doc.contents, 'env')),
+    ...literalMap(yaml, lookup(yaml, job, 'env')),
+  ]),
+})
+
+/** Every value `text` takes once its expressions resolve; an expression that cannot becomes UNRESOLVED. */
+const expandExpressions = (text: string, scope: ExpressionScope): string[] => {
+  let results = ['']
+  let last = 0
+  for (const match of text.matchAll(EXPRESSION)) {
+    const literal = text.slice(last, match.index)
+    last = (match.index ?? 0) + match[0].length
+    const reference = /^(matrix|env)\.([A-Za-z_][\w-]*)$/.exec(match[1])
+    const options = !reference
+      ? undefined
+      : reference[1] === 'matrix'
+      ? scope.matrix.get(reference[2])
+      : [scope.env.get(reference[2])].filter((value): value is string => value !== undefined)
+    const choices = options && options.length > 0 ? options : [UNRESOLVED]
+    results = results
+      .flatMap((prefix) => choices.map((choice) => `${prefix}${literal}${choice}`))
+      .slice(0, MAX_EXPANSIONS)
+  }
+  return results.map((prefix) => `${prefix}${text.slice(last)}`)
+}
+
+const workflowImageUses = (
+  written: string,
+  context: ImageContext,
+  scope: ExpressionScope,
+  production: ProductionVersions,
+): ImageUse[] =>
+  expandExpressions(written, scope).flatMap((resolved) => imageUse(resolved, context, production, written) ?? [])
+
+// A step that pulls, tags, runs or creates containers names its images in its script. A token counts
+// when it carries an explicit tag (`postgres:16`, `redis:alpine`), or directly follows `pull` — never a
+// bare word such as a container name, `redis-cli`, or a URL. Expressions resolve first, as GitHub
+// substitutes them before the shell runs; a still-unresolved token counts only when its literal part is
+// a database image, since a script is mostly not images.
+const DOCKER_STEP_PATTERN = /\bdocker\b[^\n]*\b(?:pull|tag|run|create)\b/
 const IMAGE_TOKEN_PATTERN = /^(?:[a-z0-9][\w.-]*(?::\d+)?\/)*[a-z0-9][\w.-]*(?::[\w][\w.-]*)?(?:@sha256:[0-9a-f]+)?$/i
 
-const prePullImages = (yaml: Yaml, job: string, runNode: unknown, production: ProductionVersions): ImageUse[] => {
+const runStepImages = (
+  yaml: Yaml,
+  job: string,
+  runNode: unknown,
+  scope: ExpressionScope,
+  production: ProductionVersions,
+): ImageUse[] => {
   const script = scalarText(yaml, runNode)
-  if (!script || !PULL_STEP_PATTERN.test(script)) return []
+  if (!script || !DOCKER_STEP_PATTERN.test(script)) return []
   const scalar = deref(yaml, runNode) as Scalar
   const block = scalar.type === Scalar.BLOCK_LITERAL || scalar.type === Scalar.BLOCK_FOLDED
   const firstLine = (lineOf(yaml, scalar) ?? 0) + (block ? 1 : 0)
   const uses: ImageUse[] = []
   script.split('\n').forEach((text, index) => {
-    const tokens = text.split(/[\s;|&()'"]+/).filter(Boolean)
+    const context: ImageContext = {
+      origin: 'ci',
+      where: `job "${job}" run step`,
+      file: yaml.path,
+      line: firstLine + index,
+    }
+    const tokens = text
+      .replace(EXPRESSION, (match) => match.replace(/\s+/g, ''))
+      .split(/[\s;|&()'"]+/)
+      .filter(Boolean)
     tokens.forEach((token, position) => {
-      if (!IMAGE_TOKEN_PATTERN.test(token)) return
-      if (!parseImageRef(token).tag && tokens[position - 1] !== 'pull') return
-      const context = {
-        origin: 'ci' as const,
-        where: `job "${job}" pre-pull step`,
-        file: yaml.path,
-        line: firstLine + index,
+      for (const resolved of expandExpressions(token, scope)) {
+        if (!IMAGE_TOKEN_PATTERN.test(resolved.replace(UNRESOLVED, 'x'))) continue
+        const ref = parseImageRef(resolved)
+        if (!ref.tag && tokens[position - 1] !== 'pull') continue
+        if (!engineOf(parseImageRef(resolved.replace(UNRESOLVED, '')).basename)) continue
+        const use = imageUse(resolved, context, production, token)
+        if (use) uses.push(use)
       }
-      const use = imageUse(token, context, production)
-      if (use) uses.push(use)
     })
   })
   return uses
@@ -457,23 +606,30 @@ const prePullImages = (yaml: Yaml, job: string, runNode: unknown, production: Pr
 
 const workflowImages = (yaml: Yaml, production: ProductionVersions): ImageUse[] =>
   entries(yaml, lookup(yaml, yaml.doc.contents, 'jobs')).flatMap(([job, definition]) => {
-    const services = entries(yaml, lookup(yaml, definition, 'services')).flatMap(([service, spec]) => {
-      const node = lookup(yaml, spec, 'image')
-      const image = scalarText(yaml, node)
+    const scope = jobScope(yaml, definition)
+    const imageAt = (node: unknown, where: string): ImageUse[] => {
+      const image = scalarText(yaml, node)?.trim()
       if (!image) return []
-      const context = {
-        origin: 'ci' as const,
-        where: `job "${job}" service "${service}"`,
-        file: yaml.path,
-        line: lineOf(yaml, node),
-      }
-      return imageUse(image, context, production) ?? []
-    })
+      return workflowImageUses(
+        image,
+        { origin: 'ci', where, file: yaml.path, line: lineOf(yaml, node) },
+        scope,
+        production,
+      )
+    }
+    const services = entries(yaml, lookup(yaml, definition, 'services')).flatMap(([service, spec]) =>
+      imageAt(lookup(yaml, spec, 'image'), `job "${job}" service "${service}"`),
+    )
+    const container = lookup(yaml, definition, 'container')
+    const containerImage = imageAt(
+      isMap(container) ? lookup(yaml, container, 'image') : container,
+      `job "${job}" container`,
+    )
     const steps = lookup(yaml, definition, 'steps')
-    const pulls = isSeq(steps)
-      ? steps.items.flatMap((step) => prePullImages(yaml, job, lookup(yaml, step, 'run'), production))
+    const runs = isSeq(steps)
+      ? steps.items.flatMap((step) => runStepImages(yaml, job, lookup(yaml, step, 'run'), scope, production))
       : []
-    return [...services, ...pulls]
+    return [...services, ...containerImage, ...runs]
   })
 
 const formatVersion = (engine: Engine, version: EngineVersion): string =>
@@ -505,8 +661,20 @@ const ADVISORY: Record<Engine, { example: string; source: string }> = {
 }
 
 const checkVersions = (uses: ImageUse[], production: ProductionVersions, findings: DevServiceFinding[]) => {
+  for (const use of uses.filter((candidate) => candidate.valkey && candidate.version)) {
+    findings.push({
+      severity: 'warning',
+      check: SERVICE_IMAGE_VERSIONS_CHECK,
+      message:
+        `${use.where} runs Valkey (${use.image}). Valkey versions do not track Redis versions, so it is not compared ` +
+        `with Redis pins or a recorded Redis production version. Check it against what production runs by hand.`,
+      file: use.file,
+      line: use.line,
+    })
+  }
+
   for (const engine of ['postgres', 'redis'] as const) {
-    const engineUses = uses.filter((use) => use.engine === engine)
+    const engineUses = uses.filter((use) => use.engine === engine && !use.valkey)
     if (engineUses.length === 0) continue
     const recorded = production[engine]
 
