@@ -83,3 +83,33 @@ pnpm exec nestled-doctor --update-guard-baseline \
 Repeat `--guard-operation` to select more entries. Selecting a removed operation deletes only that
 entry. Unknown selections fail without writing the baseline. Omitting all selections retains the
 full baseline refresh for initial adoption; review the whole diff before committing it.
+
+## Dev and CI service containers
+
+Doctor reads the dev compose files — `.dev/docker-compose*.yml` / `.dev/compose*.yml`, plus the
+root `compose.yaml` / `docker-compose.yml` files a bare `docker compose up` loads and their
+`.override` / `.dev` / `.local` variants — and the `services:` and image pre-pull steps of
+`.github/workflows/*.yml`. Every service and every profile is checked; aliases and `<<` merge keys
+are followed, and `${VAR:-default}` resolves to its default.
+
+| check                    | severity | rule                                                                                                                                                                                                                                                                                                  |
+| ------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dev-service-ports`      | error    | Every published port binds loopback: `127.0.0.1` (any `127.x`), `[::1]` or `localhost`, in short syntax or as long-syntax `host_ip`. A bare `5432:5432` or `5432`, `0.0.0.0`, `::` and `network_mode: host` fail. `expose:` is not publishing and is ignored.                                         |
+| `service-image-pins`     | error    | Every Postgres image (`postgres`, `pgvector/pgvector`, `postgis/postgis`, `timescale/timescaledb`, …) and Redis image (`redis`, `valkey/valkey`, `redis/redis-stack`, …) names its major. No tag, `latest`, and floating tags such as `alpine` fail. pgvector and TimescaleDB tags must carry `pgNN`. |
+| `service-image-versions` | error    | Dev compose and CI run the same Postgres major and the same Redis major. Once production is recorded, every pin must match it instead.                                                                                                                                                                |
+| `service-image-versions` | warning  | Production's version is not recorded.                                                                                                                                                                                                                                                                 |
+
+Record what production runs in `.nestled-updates/doctor.config.json`:
+
+```json
+{
+  "selectFileSuffixes": [".select.ts"],
+  "production": { "postgres": 16, "redis": "7.2" }
+}
+```
+
+Read Postgres from `SHOW server_version` and Redis from `redis_version` in `INFO server` on the
+production instance. Postgres is compared by major. Redis is compared by major, and also by minor
+when one is recorded: with `"redis": "7.2"`, `redis:7.4` and `redis:7` (which floats across 7.x)
+both fail. Write Redis as a string, since the JSON number `7.10` reads as `7.1`. Unknown keys and
+unreadable values are rejected, not ignored.
