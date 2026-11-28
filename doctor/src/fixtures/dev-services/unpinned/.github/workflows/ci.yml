@@ -1,0 +1,12 @@
+name: CI
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:latest
+      cache:
+        image: valkey/valkey
+    steps:
+      - run: docker pull redis

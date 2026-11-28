@@ -384,6 +384,9 @@ importers:
       typescript:
         specifier: ^5.9.0 || ^6.0.0
         version: 6.0.3
+      yaml:
+        specifier: ^2.8.0
+        version: 2.9.0
 
   generators:
     dependencies:

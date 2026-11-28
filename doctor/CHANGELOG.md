@@ -1,3 +1,15 @@
+## Unreleased
+
+- Check dev and CI service containers. `dev-service-ports` fails a dev compose port published beyond
+  loopback (a bare `5432:5432` or `5432`, `0.0.0.0`, `::`, a long-syntax port without `host_ip`, or
+  `network_mode: host`). `service-image-pins` fails a Postgres or Redis image in dev compose, CI
+  `services:` or a CI pre-pull step that names no major (`latest`, no tag, `alpine`).
+  `service-image-versions` fails when local and CI run different majors.
+- Record production versions as `"production": { "postgres": 16, "redis": "7.2" }` in
+  `.nestled-updates/doctor.config.json`. Every pin must then match production (Redis by major.minor
+  when the minor is recorded). Doctor warns when production is not recorded.
+- New dependency: `yaml`.
+
 ## 0.7.0
 
 - Accept TypeScript 6: the `typescript` dependency widens from `^5.9.0` to `^5.9.0 || ^6.0.0`. The

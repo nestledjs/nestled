@@ -1,0 +1,64 @@
+# Every way of publishing beyond loopback, one per service, each of which must be reported.
+name: example-app
+
+x-exposed: &exposed
+  ports:
+    - '5440:5432'
+
+services:
+  bare-pair:
+    image: postgres:16
+    ports:
+      - '5432:5432'
+  bare-target:
+    image: postgres:16
+    ports:
+      - '5432'
+  bare-number:
+    image: redis:7.2
+    ports:
+      - 6379
+  all-ipv4:
+    image: redis:7.2
+    ports:
+      - '0.0.0.0:6379:6379'
+  all-ipv6-bracketed:
+    image: redis:7.2
+    ports:
+      - '[::]:6380:6379'
+  all-ipv6-long:
+    image: redis:7.2
+    ports:
+      - target: 6379
+        published: 6381
+        host_ip: '::'
+  long-no-host-ip:
+    image: redis:7.2
+    ports:
+      - target: 6379
+        published: 6382
+  long-all-ipv4:
+    image: redis:7.2
+    ports:
+      - target: 6379
+        host_ip: 0.0.0.0
+  lan-address:
+    image: redis:7.2
+    ports:
+      - '192.168.1.10:6383:6379'
+  address-from-variable:
+    image: redis:7.2
+    ports:
+      - '${BIND_ADDRESS}:6384:6379'
+  in-a-profile:
+    image: postgres:16
+    profiles:
+      - testing
+    ports:
+      - '5433:5432/tcp'
+  merged-in:
+    <<: *exposed
+    image: postgres:16
+  host-network:
+    image: redis:7.2
+    network_mode: host

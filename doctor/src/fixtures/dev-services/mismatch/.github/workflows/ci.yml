@@ -1,0 +1,15 @@
+name: CI
+on: [push]
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:17
+      redis:
+        image: mirror.gcr.io/library/redis:8-alpine
+  schema:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Pre-pull
+        run: docker pull postgres:15 && docker pull redis:7.2-alpine
