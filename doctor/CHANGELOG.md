@@ -1,4 +1,4 @@
-## Unreleased
+## 0.8.0
 
 - Check dev and CI service containers. `dev-service-ports` fails a dev compose port published beyond
   loopback (a bare `5432:5432` or `5432`, `0.0.0.0`, `::`, a long-syntax port without `host_ip`, or
