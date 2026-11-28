@@ -1,0 +1,5 @@
+services:
+  redis:
+    ports:
+      - target: 6380
+        host_ip: '[::1]'

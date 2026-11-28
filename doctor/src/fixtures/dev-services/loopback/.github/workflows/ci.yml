@@ -1,0 +1,24 @@
+name: CI
+on: [push]
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:16
+        ports:
+          - 5432:5432
+      redis:
+        image: mirror.gcr.io/library/redis:7.2-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pre-pull compose images
+        run: |
+          for image in postgres:16 redis:7.2-alpine; do
+            docker pull "mirror.gcr.io/library/$image"
+            docker tag "mirror.gcr.io/library/$image" "$image"
+          done
+      - name: Unrelated step
+        run: redis-cli -u redis://127.0.0.1:6379 ping && pg_isready -h localhost

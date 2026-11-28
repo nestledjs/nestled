@@ -81,6 +81,12 @@ import {
 } from './doctor-operation-analysis'
 import { parseReasonedExemptions, type ReasonedExemptions } from './doctor-reasoned-exemptions'
 import { readRepoConfig, REPO_CONFIG_PATH } from './doctor-repo-config'
+import {
+  analyzeDevServices,
+  discoverDevServiceSources,
+  readProductionVersions,
+  SERVICE_IMAGE_VERSIONS_CHECK,
+} from './doctor-dev-services'
 
 type Finding = {
   check: string
@@ -1905,6 +1911,20 @@ const checkDevPortPairings = () => {
   checkServicePortPairings(read)
 }
 
+// Dev and CI service containers: every published dev port binds loopback, every Postgres and Redis
+// image names its major, local matches CI, and both match production once the repo records it. These
+// FAIL rather than warn: the compose file and workflows are committed, so CI sees exactly what a
+// developer does, and each fix is a one-line pin. Only "production is not recorded" is advisory.
+const checkDevServices = () => {
+  const production = readProductionVersions()
+  if (production.invalid) fail(SERVICE_IMAGE_VERSIONS_CHECK, production.invalid, REPO_CONFIG_PATH)
+  const findings = analyzeDevServices({ ...discoverDevServiceSources(), production: production.versions })
+  for (const finding of findings) {
+    const report = finding.severity === 'error' ? fail : warn
+    report(finding.check, finding.message, finding.file, finding.line)
+  }
+}
+
 // `GlobalAuthGuard` applies equally to GraphQL resolvers and REST controllers. Declaration is the
 // only way through, so Doctor must inspect both surfaces or a controller can pass review and start
 // returning 403 for every request at runtime. Generated CRUD is covered here too rather than
@@ -2351,6 +2371,7 @@ checkPublishedPackageVersions()
 checkUpgradeNoteImpactGate()
 checkCookieDomainConfig()
 checkDevPortPairings()
+checkDevServices()
 checkGuardRegressions()
 checkUnguardedRootOperations()
 checkAuthLevelDeclarations()
