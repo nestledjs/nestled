@@ -25,3 +25,8 @@ onlyBuiltDependencies:
   - prisma-graphql-type-decimal
   - type-graphql
   - unrs-resolver
+
+# eslint-plugin-react-hooks accepts zod ^3.25 || ^4; pin the transitive copy to a
+# patched zod 4 (GHSA-mrhx-c7xc-m3w5 has no zod 3 fix).
+overrides:
+  zod: ^4.6.7
