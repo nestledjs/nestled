@@ -502,6 +502,15 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   /** The symbolic HEAD the run works on; a step that moves it elsewhere is not the run's to undo. */
   const headRef = () => gitOutput(root, ['symbolic-ref', '--quiet', 'HEAD']) || 'HEAD';
   const runRef = headRef();
+  /**
+   * A step (an install script, a hook, verification) left HEAD on another branch. From then on nothing
+   * in the working tree or ledger is the run's: no restore, no rollback, no outcome, no baseline.
+   */
+  const movedAway = () => headRef() !== runRef;
+  const movedAwayBlock = (id: string): BlockedInfo => ({
+    id,
+    reason: `A step switched HEAD from ${runRef} to ${headRef()}; nothing was recorded.`,
+  });
   /** Every commit the run made, its own and those its steps (install scripts, hooks, verification) made. */
   const runCommits = new Set<string>();
   const forked = new Set(options.forkedAreas ?? config.forkedAreas ?? []);
@@ -556,15 +565,25 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     const ignoredBefore = ignoredPaths(root);
     const headBefore = gitOutput(root, ['rev-parse', 'HEAD']);
     const userFiles = snapshotFiles(root, dirtyAtStart);
+    // Committer times have one-second resolution.
+    const stepStart = Math.floor(Date.now() / 1000) - 1;
     const result = step();
     // What it left uncommitted, and what it committed (a script, or a hook, can commit too).
     const changed = new Set([...dirtyPaths(root)].filter((path) => !dirtyBefore.has(path) && !isBookkeeping(path)));
     const headAfter = gitOutput(root, ['rev-parse', 'HEAD']);
-    // Commits made on the run's branch during the step are the run's; after a switch to another
-    // branch they are that branch's history, which a rollback must not touch (it refuses, below).
-    if (headBefore && headAfter && headAfter !== headBefore && headRef() === runRef) {
-      const made = git(root, ['rev-list', `${headBefore}..${headAfter}`]).stdout;
-      made.split('\n').filter(Boolean).forEach((sha) => runCommits.add(sha));
+    // A commit is the run's only when the step created it on the run's branch: committed after the
+    // step started, and on no other ref. Commits a step merely brought in (a merge of an existing
+    // branch) are someone else's history, and a rollback refuses to reset over them (below).
+    if (headBefore && headAfter && headAfter !== headBefore && !movedAway()) {
+      const made = git(root, ['log', '--format=%H %ct', `${headBefore}..${headAfter}`]).stdout;
+      for (const line of made.split('\n').filter(Boolean)) {
+        const [sha, time] = line.split(' ');
+        if (Number(time) < stepStart) continue;
+        const holders = gitOutput(root, ['for-each-ref', '--format=%(refname)', '--contains', sha])
+          .split('\n')
+          .filter((ref) => ref && ref !== runRef);
+        if (!holders.length) runCommits.add(sha);
+      }
     }
     if (headBefore && headAfter && headAfter !== headBefore) {
       const committed = git(root, ['diff', '--name-only', '-z', '--no-renames', headBefore, headAfter]).stdout;
@@ -609,7 +628,8 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     const foreign = foreignHistory();
     if (foreign) {
       notRolledBack = `Nothing was rolled back: ${foreign} Review the branch and working tree, and undo the run's commits by hand.`;
-      unrecovered.push(...restoreChangedFiles(root, bookkeepingAtStart).unrecovered);
+      // On another branch, its bookkeeping is that branch's: leave it exactly as it is.
+      if (!movedAway()) unrecovered.push(...restoreChangedFiles(root, bookkeepingAtStart).unrecovered);
       return;
     }
     // None was in progress at the start, so any merge (or similar) a step left behind is the run's.
@@ -674,6 +694,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
       targets.forEach((path) => noteTouched.add(path));
       // The install may write more than the lockfile, and its scripts may write anything.
       const { result, sideEffects, clobbered } = guarded(() => applyPackageReleases(projectDir, note, plan));
+      if (movedAway()) {
+        blocked = movedAwayBlock(note.id);
+        break;
+      }
       sideEffects.forEach((path) => noteTouched.add(path));
       blocked = uncommittedBlock(note.id, clobbered);
       if (blocked) break;
@@ -706,6 +730,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
       // Guarded like any other step: a patch that drops an ignore rule surfaces the user's ignored files,
       // which must be known as theirs before a later step can commit them.
       const patchStep = guarded(() => tryApplyPatch(projectDir, diff, () => changes.restore(paths)));
+      if (movedAway()) {
+        blocked = movedAwayBlock(note.id);
+        break;
+      }
       blocked = uncommittedBlock(note.id, patchStep.clobbered);
       if (blocked) break;
       const patch = patchStep.result;
@@ -729,6 +757,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     // Only the note's own paths, even on a clean start: `add -A` would also sweep in an ignored file a
     // step merely un-ignored, which a later `reset --hard` would then delete.
     const commit = guarded(() => commitPaths(root, message, [...noteTouched]));
+    if (movedAway()) {
+      blocked = movedAwayBlock(note.id);
+      break;
+    }
     blocked = uncommittedBlock(note.id, commit.clobbered);
     if (blocked) break;
     if (!commit.result) {
@@ -755,8 +787,9 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     rollback();
     // Never recorded as `blocked`: whether the note can go in is the operator's call. It stays pending
     // (or keeps whatever outcome the operator already gave it) and is reported as needing adaptation.
+    // A ledger on a branch a step switched to is that branch's, and is left alone.
     advance();
-    writeUpgradeLog(projectDir, log);
+    if (!movedAway()) writeUpgradeLog(projectDir, log);
     return {
       status: 'blocked',
       channel,
@@ -781,7 +814,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     rollback();
     // The run's notes were rolled back; they stay pending rather than being recorded as `blocked`.
     advance();
-    writeUpgradeLog(projectDir, log);
+    if (!movedAway()) writeUpgradeLog(projectDir, log);
     return {
       status: 'verification-failed',
       channel,
@@ -795,6 +828,20 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   // Verification passed, but rewrote or committed the user's uncommitted work: undo the run rather than
   // ship it. Like any block caused by the user's work, it is not recorded against the notes.
   const verificationBlock = uncommittedBlock(commands.join('; '), guardedVerification?.clobbered ?? []);
+  // Verification passed but left HEAD on another branch: the upgrade commits are on the run's branch,
+  // so recording them, or advancing a baseline, on this one would be false. Leave it all alone.
+  if (movedAway()) {
+    rollback();
+    return {
+      status: 'blocked',
+      channel,
+      branch,
+      applied: [],
+      verification,
+      blocked: withRecovery(movedAwayBlock(commands.join('; '))),
+      baselineRelease: log.template.baselineRelease,
+    };
+  }
   if (verificationBlock) {
     rollback();
     advance();
