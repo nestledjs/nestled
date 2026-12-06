@@ -190,6 +190,24 @@ describe('apply leaves the checked-out branch alone', () => {
     expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.02.0');
   });
 
+  it('refuses an unknown option such as --dry-run before changing anything', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    const start = headCommit();
+    const ledgerBefore = readFileSync(join(repo, '.nestled', 'upgrade-log.yaml'), 'utf8');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(run(['apply', '--project', repo, '--manifest', manifestFile(), '--dry-run'])).toBe(1);
+      expect(err.mock.calls.flat().join(' ')).toContain('--dry-run');
+    } finally {
+      log.mockRestore();
+      err.mockRestore();
+    }
+    expect(headBranch()).toBe(WORK_BRANCH);
+    expect(headCommit()).toBe(start);
+    expect(readFileSync(join(repo, '.nestled', 'upgrade-log.yaml'), 'utf8')).toBe(ledgerBefore);
+  });
+
   it('switches to nestled-update/<channel>-<ceiling> only when --branch is given', () => {
     writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
 
