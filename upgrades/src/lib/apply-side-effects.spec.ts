@@ -178,6 +178,48 @@ describe('apply leaves the checked-out branch alone', () => {
   });
 });
 
+describe('apply refuses up front what it could not finish cleanly', () => {
+  it('will not apply on an existing --branch whose ledger differs, and goes back untouched', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    git(repo, ['checkout', '-q', '-b', 'chore/nestled-upgrades']);
+    recordByHand({ 'note-1': { status: 'blocked', notes: 'Recorded only on this branch.' } });
+    git(repo, ['checkout', '-q', WORK_BRANCH]);
+    const start = headCommit();
+
+    expect(() => apply({ branch: 'chore/nestled-upgrades' })).toThrow(/different \.nestled\/upgrade-log\.yaml/);
+
+    expect(headBranch()).toBe(WORK_BRANCH);
+    expect(headCommit()).toBe(start);
+    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello\n');
+    expect(entry('note-1')).toBeUndefined();
+    git(repo, ['checkout', '-q', 'chore/nestled-upgrades']);
+    expect(entry('note-1')).toEqual({ status: 'blocked', notes: 'Recorded only on this branch.' });
+  });
+
+  it('refuses a PR from a detached HEAD before applying or recording anything', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    git(repo, ['checkout', '-q', '--detach']);
+    const start = headCommit();
+
+    expect(() => apply({ autoPR: true })).toThrow(/detached/);
+
+    expect(headCommit()).toBe(start);
+    expect(entry('note-1')).toBeUndefined();
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+  });
+
+  it('refuses a PR from the base branch itself before applying or recording anything', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    git(repo, ['checkout', '-q', 'develop']);
+    const start = headCommit();
+
+    expect(() => apply({ autoPR: true })).toThrow(/Already on develop/);
+
+    expect(headCommit()).toBe(start);
+    expect(entry('note-1')).toBeUndefined();
+  });
+});
+
 describe('apply never overwrites an outcome already in the ledger', () => {
   it('keeps a non-terminal outcome on a note it applies', () => {
     writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
