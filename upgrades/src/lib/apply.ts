@@ -518,6 +518,23 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
    * branch, and no rollback was refused (a refused rollback leaves the tree, ledger included, as is).
    */
   const ledgerIsOurs = () => !movedAway() && !notRolledBack;
+  /** Outcomes this run decided on, recorded only where the ledger has none when it is written. */
+  const runOutcomes = new Map<string, Outcome>();
+  /**
+   * Write the run's outcomes and baseline into the ledger as it is on disk now, not as it was read:
+   * a step (a merge during verification) may have brought in outcomes and fields of its own, which
+   * are kept. Only notes with no outcome there get the run's; the baseline then advances across
+   * every release that the resulting ledger shows complete.
+   */
+  const persist = (releases = pending.ceiling ? releasesForBaseline(feed.manifest, pending) : []) => {
+    const current = readUpgradeLog(projectDir);
+    current.upgrades ??= {};
+    for (const [id, outcome] of runOutcomes) recordOutcomeIfUnset(current, id, outcome);
+    advanceBaseline(current, releases);
+    writeUpgradeLog(projectDir, current);
+    log.template = current.template;
+    log.upgrades = current.upgrades;
+  };
   const movedAwayBlock = (id: string): BlockedInfo => ({
     id,
     reason: `A step switched HEAD from ${runRef} to ${headRef()}; nothing was recorded.`,
@@ -718,7 +735,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
         break;
       }
       if (result.status === 'not-applicable' && !includesPatch(note)) {
-        recordOutcomeIfUnset(log, note.id, 'not-applicable');
+        runOutcomes.set(note.id, 'not-applicable');
         continue;
       }
       entry.packageUpdated = result.updated;
@@ -801,8 +818,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     // (or keeps whatever outcome the operator already gave it) and is reported as needing adaptation.
     // A ledger on a branch a step switched to is that branch's, and is left alone.
     if (ledgerIsOurs()) {
-      advance();
-      writeUpgradeLog(projectDir, log);
+      persist();
     }
     return {
       status: 'blocked',
@@ -828,8 +844,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     rollback();
     // The run's notes were rolled back; they stay pending rather than being recorded as `blocked`.
     if (ledgerIsOurs()) {
-      advance();
-      writeUpgradeLog(projectDir, log);
+      persist();
     }
     return {
       status: 'verification-failed',
@@ -861,8 +876,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   if (verificationBlock) {
     rollback();
     if (ledgerIsOurs()) {
-      advance();
-      writeUpgradeLog(projectDir, log);
+      persist();
     }
     return {
       status: 'blocked',
@@ -880,7 +894,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     let outcome: Outcome = 'applied';
     if (entry.review) outcome = 'needs-review';
     else if (entry.alreadyApplied) outcome = 'superseded';
-    recordOutcomeIfUnset(log, note.id, outcome);
+    runOutcomes.set(note.id, outcome);
   }
   // Hold the baseline just below reviewReleaseId, not just below `pending.ceiling`: computePending
   // stops re-offering a release once the baseline passes it, terminal-note-status or not (see
@@ -891,8 +905,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   const eligibleReleases = releasesForBaseline(feed.manifest, pending).filter(
     (release) => !reviewReleaseId || compareReleaseId(release.id, reviewReleaseId) < 0,
   );
-  advanceBaseline(log, eligibleReleases);
-  writeUpgradeLog(projectDir, log);
+  persist(eligibleReleases);
 
   let pr: PrResult | undefined;
   // `branch` is named and is not the base: checked before the run started.
