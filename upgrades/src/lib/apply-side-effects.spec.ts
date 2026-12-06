@@ -220,6 +220,52 @@ describe('apply refuses up front what it could not finish cleanly', () => {
   });
 });
 
+describe('--branch never costs the operator their ledger', () => {
+  it('refuses to switch over an untracked, ignored ledger', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    git(repo, ['branch', 'chore/nestled-upgrades']);
+    git(repo, ['rm', '-q', '--cached', '.nestled/upgrade-log.yaml']);
+    writeFileSync(join(repo, '.gitignore'), '.nestled/upgrade-log.yaml\n', 'utf8');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'keep the ledger local']);
+    const log = readUpgradeLog(repo);
+    log.upgrades['note-1'] = { status: 'in-progress', notes: 'Only on disk.' };
+    writeUpgradeLog(repo, log);
+    const ledger = readFileSync(join(repo, '.nestled', 'upgrade-log.yaml'), 'utf8');
+
+    expect(() => apply({ branch: 'chore/nestled-upgrades' })).toThrow();
+
+    expect(headBranch()).toBe(WORK_BRANCH);
+    expect(readFileSync(join(repo, '.nestled', 'upgrade-log.yaml'), 'utf8')).toBe(ledger);
+  });
+
+  it('switches back from a branch that lacks the project directory', () => {
+    const app = join(repo, 'app');
+    mkdirSync(app);
+    writeFileSync(join(app, 'hello.txt'), 'hello\n', 'utf8');
+    initBaseline(app, { at: '2026.01.0', channel: 'stable' });
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'add app']);
+    writeFileSync(
+      join(feedDir, 'patches', 'app.diff'),
+      ['--- a/app/hello.txt', '+++ b/app/hello.txt', '@@ -1 +1 @@', '-hello', '+hello world', ''].join('\n'),
+      'utf8',
+    );
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'app.diff' }] }]);
+    git(repo, ['branch', 'chore/no-app', 'develop']);
+    const start = headCommit();
+
+    expect(() => applyRun(app, { manifestFile: manifestFile(), verification: [], branch: 'chore/no-app' })).toThrow(
+      /different \.nestled\/upgrade-log\.yaml/,
+    );
+
+    expect(headBranch()).toBe(WORK_BRANCH);
+    expect(headCommit()).toBe(start);
+    expect(readFileSync(join(app, 'hello.txt'), 'utf8')).toBe('hello\n');
+    expect(readUpgradeLog(app).template.baselineRelease).toBe('2026.01.0');
+  });
+});
+
 describe('a PR is never opened from its own base branch', () => {
   it('refuses --branch naming the PR base before switching, applying or recording anything', () => {
     writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
