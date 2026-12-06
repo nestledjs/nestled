@@ -313,11 +313,15 @@ function inferVerification(cwd: string): string[] {
   return commands;
 }
 
-function runVerification(cwd: string, commands: string[]): VerificationResult[] {
-  return commands.map((command) => {
+/** Run each command in turn, stopping as soon as `stop` says so (checked after every command). */
+function runVerification(cwd: string, commands: string[], stop: () => boolean = () => false): VerificationResult[] {
+  const results: VerificationResult[] = [];
+  for (const command of commands) {
     const result = spawnSync(command, { cwd, shell: true, encoding: 'utf8' });
-    return { command, status: result.status ?? 1, output: result.stdout ?? '', error: result.stderr ?? '' };
-  });
+    results.push({ command, status: result.status ?? 1, output: result.stdout ?? '', error: result.stderr ?? '' });
+    if (stop()) break;
+  }
+  return results;
 }
 
 function releasesForBaseline(manifest: Manifest, pending: PendingResult) {
@@ -507,6 +511,13 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
    * in the working tree or ledger is the run's: no restore, no rollback, no outcome, no baseline.
    */
   const movedAway = () => headRef() !== runRef;
+  /** Set when the rollback found history it can't attribute to the run, and so left everything alone. */
+  let notRolledBack: string | undefined;
+  /**
+   * Whether the ledger on disk is still the one this run read and may rewrite: HEAD is on the run's
+   * branch, and no rollback was refused (a refused rollback leaves the tree, ledger included, as is).
+   */
+  const ledgerIsOurs = () => !movedAway() && !notRolledBack;
   const movedAwayBlock = (id: string): BlockedInfo => ({
     id,
     reason: `A step switched HEAD from ${runRef} to ${headRef()}; nothing was recorded.`,
@@ -537,8 +548,6 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   ]);
   /** User state that could not be put back, and where it was saved instead; reported with any block. */
   const unrecovered: { path: string; savedTo: string }[] = [];
-  /** Set when the rollback found history it can't attribute to the run, and so left everything alone. */
-  let notRolledBack: string | undefined;
   const withRecovery = (blockedInfo: BlockedInfo): BlockedInfo => {
     const info = notRolledBack
       ? { ...blockedInfo, reason: `${blockedInfo.reason} ${notRolledBack}`, notRolledBack }
@@ -568,6 +577,9 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     // Committer times have one-second resolution.
     const stepStart = Math.floor(Date.now() / 1000) - 1;
     const result = step();
+    // Moved to another branch: its files and index are that branch's. Restore nothing, claim nothing;
+    // the caller stops the run.
+    if (movedAway()) return { result, sideEffects: [], clobbered: [] };
     // What it left uncommitted, and what it committed (a script, or a hook, can commit too).
     const changed = new Set([...dirtyPaths(root)].filter((path) => !dirtyBefore.has(path) && !isBookkeeping(path)));
     const headAfter = gitOutput(root, ['rev-parse', 'HEAD']);
@@ -628,8 +640,8 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     const foreign = foreignHistory();
     if (foreign) {
       notRolledBack = `Nothing was rolled back: ${foreign} Review the branch and working tree, and undo the run's commits by hand.`;
-      // On another branch, its bookkeeping is that branch's: leave it exactly as it is.
-      if (!movedAway()) unrecovered.push(...restoreChangedFiles(root, bookkeepingAtStart).unrecovered);
+      // The bookkeeping too: on another branch it's that branch's, and on this one a step may have
+      // brought in outcomes (a merge) that the pre-run snapshot would throw away.
       return;
     }
     // None was in progress at the start, so any merge (or similar) a step left behind is the run's.
@@ -788,8 +800,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     // Never recorded as `blocked`: whether the note can go in is the operator's call. It stays pending
     // (or keeps whatever outcome the operator already gave it) and is reported as needing adaptation.
     // A ledger on a branch a step switched to is that branch's, and is left alone.
-    advance();
-    if (!movedAway()) writeUpgradeLog(projectDir, log);
+    if (ledgerIsOurs()) {
+      advance();
+      writeUpgradeLog(projectDir, log);
+    }
     return {
       status: 'blocked',
       channel,
@@ -807,14 +821,16 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   const noteVerification = [...new Set(applied.flatMap(({ note }) => note.verification ?? []))];
   const commands =
     options.verification ?? (noteVerification.length ? noteVerification : config.verification ?? inferVerification(projectDir));
-  const guardedVerification = applied.length ? guarded(() => runVerification(projectDir, commands)) : null;
+  const guardedVerification = applied.length ? guarded(() => runVerification(projectDir, commands, movedAway)) : null;
   const verification = guardedVerification?.result ?? [];
   const failed = verification.find((item) => item.status !== 0);
   if (failed) {
     rollback();
     // The run's notes were rolled back; they stay pending rather than being recorded as `blocked`.
-    advance();
-    if (!movedAway()) writeUpgradeLog(projectDir, log);
+    if (ledgerIsOurs()) {
+      advance();
+      writeUpgradeLog(projectDir, log);
+    }
     return {
       status: 'verification-failed',
       channel,
@@ -844,8 +860,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   }
   if (verificationBlock) {
     rollback();
-    advance();
-    writeUpgradeLog(projectDir, log);
+    if (ledgerIsOurs()) {
+      advance();
+      writeUpgradeLog(projectDir, log);
+    }
     return {
       status: 'blocked',
       channel,

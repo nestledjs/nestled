@@ -77,8 +77,10 @@ usually your own PR branch. It's the step that moves `baselineRelease` and
   If HEAD holds anything else by then (a step switched branches, merged in
   existing commits, or a commit appeared that the run didn't create), it doesn't
   reset at all: it reports what it found and leaves the branch and working tree
-  for you. If a step left HEAD on another branch, `apply` also records nothing
-  and leaves that branch's ledger alone, even when verification passed. Only this project's
+  for you, `.nestled/` and the ledger included: it doesn't restore or rewrite
+  them. If a step left HEAD on another branch, `apply` stops at that step (and
+  at that verification command), records nothing, and leaves that branch's files
+  and ledger alone, even when verification passed. Only this project's
   `.nestled/` (and the repository root's) count as bookkeeping. Another
   project's uncommitted `.nestled/` in the same repository is uncommitted work
   like any other, so a run needs `--allow-dirty` and leaves it alone.
