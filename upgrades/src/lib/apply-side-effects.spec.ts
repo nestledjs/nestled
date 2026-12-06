@@ -711,6 +711,96 @@ describe('rollback never resets over history the run did not make', () => {
   });
 });
 
+describe('an accepted rollback undoes the outcomes the run decided on', () => {
+  it("does not record a package note as not-applicable once the note that removed its dependency is rolled back", () => {
+    const pkg = { name: 'consumer', dependencies: { 'example-lib': '^1.0.0' } };
+    writeFileSync(join(repo, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
+    writeFileSync(join(repo, 'package-lock.json'), '{}\n', 'utf8');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'consume example-lib']);
+    patchFor('drop-dep.diff', 'package.json', `${JSON.stringify({ name: 'consumer', dependencies: {} }, null, 2)}\n`);
+    writeFileSync(
+      manifestFile(),
+      [
+        'schemaVersion: 1',
+        'channels:',
+        '  stable: "2026.02.0"',
+        'releases:',
+        '  - id: "2026.02.0"',
+        '    templateCommit: c2',
+        '    notes:',
+        '      - id: note-1',
+        '        title: note-1',
+        '        delivery: code-patch',
+        '        patch: patches/drop-dep.diff',
+        '      - id: note-2',
+        '        title: note-2',
+        '        delivery: package-release',
+        '        packageReleases:',
+        '          - name: example-lib',
+        '            targetVersion: 2.0.0',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const binDir = mkdtempSync(join(tmpdir(), 'nestled-bin-'));
+    writeFileSync(
+      join(binDir, 'npm'),
+      '#!/bin/sh\nif [ "$1" = "view" ]; then echo \'"2.0.0"\'; exit 0; fi\nexit 0\n',
+      { mode: 0o755 },
+    );
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${savedPath}`;
+    try {
+      const result = apply({ verification: ['false'] });
+
+      expect(result.status).toBe('verification-failed');
+      expect(JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8')).dependencies['example-lib']).toBe('^1.0.0');
+      expect(entry('note-1')).toBeUndefined();
+      expect(entry('note-2')).toBeUndefined();
+    } finally {
+      process.env.PATH = savedPath;
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('an unborn repository', () => {
+  it('leaves the branch a step switched to alone, ledger included', () => {
+    const fresh = mkdtempSync(join(tmpdir(), 'nestled-unborn-'));
+    try {
+      git(fresh, ['init', '-q', '-b', 'main']);
+      git(fresh, ['config', 'user.email', 'test@example.com']);
+      git(fresh, ['config', 'user.name', 'Test']);
+      git(fresh, ['config', 'commit.gpgsign', 'false']);
+      initBaseline(fresh, { at: '2026.01.0', channel: 'stable' });
+      writeFileSync(
+        join(feedDir, 'patches', 'new.diff'),
+        ['diff --git a/new.txt b/new.txt', 'new file mode 100644', '--- /dev/null', '+++ b/new.txt', '@@ -0,0 +1 @@', '+new', ''].join(
+          '\n',
+        ),
+        'utf8',
+      );
+      writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'new.diff' }] }]);
+
+      const result = applyRun(fresh, {
+        manifestFile: manifestFile(),
+        allowDirty: true,
+        branch: 'up',
+        verification: [
+          "git checkout -q -b other && printf 'theirs\\n' > .nestled/upgrade-log.yaml && git add -A && git commit -qm theirs; false",
+        ],
+      });
+
+      expect(result.blocked?.notRolledBack).toMatch(/HEAD moved/);
+      expect(readFileSync(join(fresh, '.nestled', 'upgrade-log.yaml'), 'utf8')).toBe('theirs\n');
+      expect(git(fresh, ['status', '--porcelain']).trim()).toBe('');
+    } finally {
+      rmSync(fresh, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('apply never overwrites an outcome already in the ledger', () => {
   it('keeps a non-terminal outcome on a note it applies', () => {
     writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
