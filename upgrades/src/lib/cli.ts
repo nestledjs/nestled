@@ -118,13 +118,17 @@ function cmdStatus(flags: ParsedArgs['flags']): number {
   return 0;
 }
 
+function onBranch(result: ApplyRunResult): string {
+  return result.branch ? `branch ${result.branch}` : 'the detached HEAD';
+}
+
 function reportApply(result: ApplyRunResult): number {
   switch (result.status) {
     case 'up-to-date':
       console.log(`Up to date on channel "${result.channel}" (baseline ${result.baselineRelease ?? 'unset'}).`);
       return 0;
     case 'applied':
-      console.log(`Applied ${result.applied.length} note(s) on branch ${result.branch}:`);
+      console.log(`Applied ${result.applied.length} note(s) on ${onBranch(result)}:`);
       for (const note of result.applied) {
         const via = note.via3way ? ' (3-way)' : note.alreadyApplied ? ' (already present)' : '';
         console.log(`  • ${note.id} — ${note.title}${via}`);
@@ -136,7 +140,7 @@ function reportApply(result: ApplyRunResult): number {
     case 'needs-review': {
       const clean = result.applied.filter((note) => !note.review);
       const needsReview = result.applied.filter((note) => note.review);
-      console.log(`Applied ${clean.length} note(s) on branch ${result.branch}:`);
+      console.log(`Applied ${clean.length} note(s) on ${onBranch(result)}:`);
       for (const note of clean) {
         const via = note.via3way ? ' (3-way)' : note.alreadyApplied ? ' (already present)' : '';
         console.log(`  • ${note.id} — ${note.title}${via}`);
@@ -156,13 +160,26 @@ function reportApply(result: ApplyRunResult): number {
       return 0;
     }
     case 'blocked':
-      console.error(`Blocked at ${result.blocked?.id}: ${result.blocked?.reason}`);
+      if (result.blocked?.needsAdaptation) {
+        console.error(`Needs adaptation: ${result.blocked.id}: ${result.blocked.reason}`);
+      } else {
+        console.error(`Held at ${result.blocked?.id}: ${result.blocked?.reason}`);
+      }
       if (result.blocked?.output) console.error(result.blocked.output);
-      console.error('Nothing was applied; the branch was rolled back. Adapt the note by intent, then re-run.');
+      console.error("Nothing was applied; this run's commits were rolled back.");
+      if (result.blocked?.needsAdaptation) {
+        console.error(
+          'The note was left pending in .nestled/upgrade-log.yaml. Adapt it by intent, record its outcome ' +
+            '(adapted, skipped, superseded, not-applicable, or blocked) there, then re-run.',
+        );
+      }
+      console.error(`Baseline: ${result.baselineRelease ?? 'unset'}.`);
       return 1;
     case 'verification-failed':
       console.error(`Verification failed: ${result.blocked?.reason}`);
-      console.error('Applied changes were rolled back so the tree stays clean. Fix and re-run.');
+      console.error(
+        "This run's commits were rolled back and its notes left pending in .nestled/upgrade-log.yaml. Fix and re-run.",
+      );
       return 1;
     default:
       return 1;
@@ -174,6 +191,7 @@ function cmdApply(flags: ParsedArgs['flags']): number {
   const verify = str(flags, 'verify');
   const result = applyRun(projectDir, {
     ...feedOptions(flags),
+    branch: flags.branch === true ? true : str(flags, 'branch'),
     allowDirty: flags['allow-dirty'] === true,
     autoPR: flags.pr === true ? true : undefined,
     verification: verify != null ? verify.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
@@ -190,7 +208,11 @@ Commands:
   init      Establish the baseline for this clone (from .nestled/template-version or --at)
   check     Show pending upgrades for this project's channel (no changes)
   status    Show current channel, baseline, feed, and applied history
-  apply     Apply pending upgrades on a branch (all-or-nothing, verified, rollback on failure)
+  apply     Apply pending upgrades on the current branch (all-or-nothing, verified, rollback
+            on failure), and move the baseline past every release whose notes are all terminal.
+            Never switches branches unless --branch is given, never overwrites an outcome already
+            in .nestled/upgrade-log.yaml, and never records a note as blocked: a note that
+            cannot go in is reported as needing adaptation and left pending.
   help      Show this help
 
 Options:
@@ -202,6 +224,9 @@ Options:
   --at <release>     Explicit baseline release id (init only)
   --repo <name>      Template repo name to record (init only)
   --verify <cmds>    Comma-separated verification commands (apply; else inferred)
+  --branch [name]    Apply on a dedicated branch, created if missing and checked out (default
+                     name: nestled-update/<channel>-<ceiling>). Without it, apply stays on the
+                     checked-out branch.
   --pr               Push the branch and open a PR after a successful apply
   --base <branch>    Base branch for the PR (default: develop)
   --allow-dirty      Allow apply when the working tree has uncommitted changes

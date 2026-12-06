@@ -52,13 +52,47 @@ then hand-edit `.nestled/upgrade-log.yaml` to set that note's status to a
 terminal outcome (`applied`, or `not-applicable` if it doesn't apply to this
 project). The next `apply` picks up where it left off.
 
+## What `apply` changes, and what it never touches
+
+`apply` is safe to run on the branch where you recorded outcomes, which is
+usually your own PR branch. It's the step that moves `baselineRelease` and
+`lastReviewedCommit` forward once you've recorded every note in a release.
+
+- **It works on the checked-out branch.** It never switches, creates or checks
+  out a branch unless you pass `--branch` (`nestled-update/<channel>-<ceiling>`)
+  or `--branch <name>`. Notes it applies are committed on the current branch, and
+  a failed run rolls back only the commits it made itself.
+- **It never overwrites an outcome already in the ledger.** An outcome you
+  recorded in `.nestled/upgrade-log.yaml`, terminal or not, stays exactly as you
+  wrote it. `apply` records an outcome (`applied`, `superseded`, `needs-review`,
+  `not-applicable`) only for a note that has none yet.
+- **It never writes `blocked`.** If a note's patch doesn't apply cleanly, a
+  package bump fails, verification fails, or the note touches a forked area, the
+  run is rolled back and the note is reported as *needing adaptation*. It stays
+  pending in the ledger and is offered again on the next run. Adapt it by intent,
+  then record the outcome yourself: `adapted`, `skipped`, `superseded`,
+  `not-applicable`, or `blocked` if it really can't go in. A note you've recorded
+  as `blocked` is never re-attempted.
+- **It always advances the baseline as far as it can.** On every run, including
+  one that stops at a note needing adaptation, the baseline moves past each
+  release whose notes all have a terminal outcome (`applied`, `adapted`,
+  `skipped`, `superseded`, `not-applicable`), and stops at the first release
+  that still has unfinished work. When everything up to the channel pointer is
+  terminal, `apply` makes no commits and only updates the ledger; commit that
+  change on your branch.
+
+```bash
+npx @nestledjs/upgrades apply --project .     # record-then-advance, on your branch
+nestled-update apply --branch --pr            # unattended: upgrade branch + PR
+```
+
 ## CLI
 
 ```bash
 nestled-update init      # establish this clone's baseline + channel
 nestled-update check     # show pending upgrades (no changes)
 nestled-update status    # show channel, baseline, applied history
-nestled-update apply     # apply pending upgrades
+nestled-update apply     # apply pending upgrades on the current branch
 ```
 
 ## How it reads the feed
@@ -79,7 +113,7 @@ nestled-update init --remote <template-git-url> --ref develop --channel stable
 
 - **Phase 1** — manifest schema, baseline stamp, channel-aware pending, and
   `init` / `check` / `status`.
-- **Phase 2** — real `apply`: git-fetch feed transport, branch per run, 3-way
+- **Phase 2** — real `apply`: git-fetch feed transport, optional upgrade branch (`--branch`), 3-way
   patch application, `package-release` version bumps, verification gating with
   clean rollback on failure, baseline advancement, and optional `--pr`.
 
