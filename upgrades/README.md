@@ -74,9 +74,11 @@ usually your own PR branch. It's the step that moves `baselineRelease` and
     current one. It switches back and changes nothing.
 - **It rolls back only its own work.** A failed run undoes the commits it and its
   steps made on the run's branch, and puts back exactly the paths it touched.
-  If HEAD holds anything else by then (a step switched branches, or a commit
-  appeared that the run didn't make), it doesn't reset at all: it reports what
-  it found and leaves the branch and working tree for you. Only this project's
+  If HEAD holds anything else by then (a step switched branches, merged in
+  existing commits, or a commit appeared that the run didn't create), it doesn't
+  reset at all: it reports what it found and leaves the branch and working tree
+  for you. If a step left HEAD on another branch, `apply` also records nothing
+  and leaves that branch's ledger alone, even when verification passed. Only this project's
   `.nestled/` (and the repository root's) count as bookkeeping. Another
   project's uncommitted `.nestled/` in the same repository is uncommitted work
   like any other, so a run needs `--allow-dirty` and leaves it alone.

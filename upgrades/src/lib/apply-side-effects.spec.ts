@@ -403,25 +403,68 @@ describe('another project in the same repository keeps its uncommitted ledger', 
 });
 
 describe('rollback never resets over history the run did not make', () => {
-  it('leaves everything alone when a step switches to another branch', () => {
-    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+  const ledgerFile = () => join(repo, '.nestled', 'upgrade-log.yaml');
+
+  /** A colleague's branch, one commit ahead, whose ledger records an outcome of its own. */
+  function colleagueBranch(): { theirs: string; theirLedger: string } {
     git(repo, ['checkout', '-q', '-b', 'colleague']);
     writeFileSync(join(repo, 'other.txt'), 'their work\n', 'utf8');
-    git(repo, ['commit', '-q', '-am', 'their work']);
+    const log = readUpgradeLog(repo);
+    log.upgrades['their-note'] = { status: 'in-progress', notes: 'Theirs.' };
+    writeUpgradeLog(repo, log);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'their work']);
     const theirs = headCommit();
+    const theirLedger = readFileSync(ledgerFile(), 'utf8');
     git(repo, ['checkout', '-q', WORK_BRANCH]);
+    return { theirs, theirLedger };
+  }
+
+  beforeEach(() => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+  });
+
+  it('leaves everything alone, their ledger included, when a failing step switches branches', () => {
+    const { theirs, theirLedger } = colleagueBranch();
 
     const result = apply({ verification: ['git checkout -q colleague; false'] });
 
     expect(result.status).toBe('verification-failed');
     expect(result.blocked?.notRolledBack).toMatch(/HEAD moved from refs\/heads\/.* to refs\/heads\/colleague/);
+    expect(headBranch()).toBe('colleague');
     expect(git(repo, ['rev-parse', 'colleague']).trim()).toBe(theirs);
     expect(readFileSync(join(repo, 'other.txt'), 'utf8')).toBe('their work\n');
-    expect(entry('note-1')).toBeUndefined();
+    expect(readFileSync(ledgerFile(), 'utf8')).toBe(theirLedger);
+    expect(git(repo, ['status', '--porcelain']).trim()).toBe('');
+  });
+
+  it('records nothing on either branch when a passing step switches branches', () => {
+    const { theirs, theirLedger } = colleagueBranch();
+
+    const result = apply({ verification: ['git checkout -q colleague'] });
+
+    expect(result.status).toBe('blocked');
+    expect(result.blocked?.reason).toContain('switched HEAD');
+    expect(result.blocked?.notRolledBack).toBeDefined();
+    expect(git(repo, ['rev-parse', 'colleague']).trim()).toBe(theirs);
+    expect(readFileSync(ledgerFile(), 'utf8')).toBe(theirLedger);
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+    // The run's own commit is still on the run's branch, for the operator to keep or undo.
+    expect(git(repo, ['log', '-1', '--format=%s', WORK_BRANCH]).trim()).toBe('Apply Nestled upgrade note-1');
+  });
+
+  it('does not reset away commits a step merged in from another branch', () => {
+    const { theirs } = colleagueBranch();
+
+    const result = apply({ verification: ['git merge -q --no-edit colleague; false'] });
+
+    expect(result.status).toBe('verification-failed');
+    expect(result.blocked?.notRolledBack).toMatch(/the run did not make/);
+    expect(headBranch()).toBe(WORK_BRANCH);
+    expect(git(repo, ['rev-list', 'HEAD']).split('\n')).toContain(theirs);
   });
 
   it('still rolls back commits a step made on the run branch', () => {
-    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
     const start = headCommit();
 
     const result = apply({ verification: ['git commit -q --allow-empty -m step; false'] });
