@@ -527,10 +527,17 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
    * every release that the resulting ledger shows complete.
    */
   const persist = (releases = pending.ceiling ? releasesForBaseline(feed.manifest, pending) : []) => {
-    const current = readUpgradeLog(projectDir);
+    // A step that deleted the ledger must not cost it its channel, feed and outcomes: fall back to the
+    // ledger as the run read it.
+    const current = existsSync(logPathFor(projectDir)) ? readUpgradeLog(projectDir) : log;
     current.upgrades ??= {};
     for (const [id, outcome] of runOutcomes) recordOutcomeIfUnset(current, id, outcome);
-    advanceBaseline(current, releases);
+    // Never move a baseline backwards: a merged-in ledger may already be past some of these releases.
+    const above = current.template.baselineRelease;
+    advanceBaseline(
+      current,
+      releases.filter((release) => !above || compareReleaseId(release.id, above) > 0),
+    );
     writeUpgradeLog(projectDir, current);
     log.template = current.template;
     log.upgrades = current.upgrades;
