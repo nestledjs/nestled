@@ -653,9 +653,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
    * the run started on, descend from `startCommit`, and hold nothing since then but the run's commits.
    */
   const foreignHistory = (): string | null => {
-    if (!startCommit) return null;
+    // The branch first: an unborn start has no commit to compare, but can still be switched away from.
     const ref = headRef();
     if (ref !== runRef) return `HEAD moved from ${runRef} to ${ref} during the run.`;
+    if (!startCommit) return null;
     if (git(root, ['merge-base', '--is-ancestor', startCommit, 'HEAD']).status !== 0) {
       return `HEAD no longer descends from ${startCommit}, where the run started.`;
     }
@@ -673,6 +674,9 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
       // brought in outcomes (a merge) that the pre-run snapshot would throw away.
       return;
     }
+    // The run is being undone, so are the outcomes it decided on: a `not-applicable` judged against a
+    // tree an earlier note changed may no longer hold once that note is rolled back.
+    runOutcomes.clear();
     // None was in progress at the start, so any merge (or similar) a step left behind is the run's.
     quitOperations(root);
     if (startedClean && startCommit) {
