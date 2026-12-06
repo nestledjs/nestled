@@ -561,7 +561,8 @@ describe('rollback never resets over history the run did not make', () => {
     const result = apply();
 
     expect(result.status).toBe('blocked');
-    expect(result.blocked?.notRolledBack).toMatch(/\(note-1\) is no longer in HEAD's history/);
+    // note-1's commit is gone; the rebase also rewrote note-2's, so both are reported.
+    expect(result.blocked?.notRolledBack).toMatch(/\(note-1\).* no longer in HEAD's history/);
     expect(entry('note-1')).toBeUndefined();
     expect(entry('note-2')).toBeUndefined();
     expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
