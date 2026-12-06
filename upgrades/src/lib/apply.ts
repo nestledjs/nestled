@@ -699,16 +699,14 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     git(root, ['reflog', 'show', '--format=%H%x09%gs', 'HEAD']).stdout.split('\n').filter(Boolean);
   const reflogLength = () => reflogEntries().length;
   /**
-   * The commit the commit step made: the oldest `commit` entry among the reflog entries it added,
-   * whatever subject a `commit-msg` hook gave it (later hooks may commit, reset or amend on top).
+   * The commit the commit step made: the oldest of the reflog entries it added. Staging writes no
+   * reflog entry, so the first one is `git commit`'s own, whatever its subject (a `commit-msg` hook
+   * or an inherited `GIT_REFLOG_ACTION` can change that); later hooks may commit, reset or amend on top.
    */
   const commitMadeSince = (before: number): string | undefined => {
     const entries = reflogEntries();
-    return entries
-      .slice(0, Math.max(0, entries.length - before))
-      .map((line) => line.split('\t'))
-      .reverse()
-      .find(([, subject]) => /^commit\b/.test(subject ?? ''))?.[0];
+    const added = entries.slice(0, Math.max(0, entries.length - before));
+    return added.length ? added[added.length - 1].split('\t')[0] : undefined;
   };
   /** Whether any of `paths` has changes for a commit to take (so the commit step must make one). */
   const hasChangesIn = (paths: string[]) => {

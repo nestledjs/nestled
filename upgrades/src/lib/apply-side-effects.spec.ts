@@ -644,6 +644,53 @@ describe('rollback never resets over history the run did not make', () => {
     expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
   });
 
+  describe('with an inherited GIT_REFLOG_ACTION', () => {
+    const saved = process.env.GIT_REFLOG_ACTION;
+    beforeEach(() => {
+      process.env.GIT_REFLOG_ACTION = 'custom-tool';
+    });
+    afterEach(() => {
+      if (saved === undefined) delete process.env.GIT_REFLOG_ACTION;
+      else process.env.GIT_REFLOG_ACTION = saved;
+    });
+
+    it('still identifies the note commit and records it', () => {
+      const result = apply();
+
+      expect(result.status).toBe('applied');
+      expect(entry('note-1')).toBe('applied');
+    });
+
+    it('still records nothing when a post-commit hook drops it', () => {
+      writeFileSync(
+        join(repo, '.git', 'hooks', 'post-commit'),
+        ['#!/bin/sh', 'git log -1 --format=%s | grep -q "Apply Nestled" || exit 0', 'git reset -q --hard HEAD~1', ''].join(
+          '\n',
+        ),
+        { mode: 0o755 },
+      );
+
+      const result = apply();
+
+      expect(result.status).toBe('blocked');
+      expect(result.blocked?.notRolledBack).toMatch(/\(note-1\).* no longer in HEAD's history/);
+      expect(entry('note-1')).toBeUndefined();
+    });
+  });
+
+  it('accepts a note that was already present and needed no commit', () => {
+    writeFileSync(join(repo, 'hello.txt'), 'hello world\n', 'utf8');
+    git(repo, ['commit', '-q', '-am', 'already there']);
+    const start = headCommit();
+
+    const result = apply();
+
+    expect(result.status).toBe('applied');
+    expect(headCommit()).toBe(start);
+    expect(entry('note-1')).toBe('superseded');
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.02.0');
+  });
+
   it('stops verification at the command that switches branches', () => {
     colleagueBranch();
 
