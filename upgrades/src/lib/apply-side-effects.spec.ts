@@ -402,6 +402,44 @@ describe('another project in the same repository keeps its uncommitted ledger', 
   });
 });
 
+describe('a refused rollback keeps outcomes merged into a subdirectory project ledger', () => {
+  it('does not put back the pre-run ledger over them on an --allow-dirty run', () => {
+    const app = join(repo, 'app');
+    mkdirSync(app);
+    writeFileSync(join(app, 'hello.txt'), 'hello\n', 'utf8');
+    initBaseline(app, { at: '2026.01.0', channel: 'stable' });
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'add app']);
+    writeFileSync(
+      join(feedDir, 'patches', 'app.diff'),
+      ['--- a/app/hello.txt', '+++ b/app/hello.txt', '@@ -1 +1 @@', '-hello', '+hello world', ''].join('\n'),
+      'utf8',
+    );
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'app.diff' }] }]);
+    // A colleague's branch records an outcome in the app's ledger.
+    git(repo, ['checkout', '-q', '-b', 'colleague']);
+    const theirs = readUpgradeLog(app);
+    theirs.upgrades['their-note'] = 'adapted';
+    writeUpgradeLog(app, theirs);
+    git(repo, ['commit', '-q', '-am', 'their outcome']);
+    git(repo, ['checkout', '-q', WORK_BRANCH]);
+    // The operator has uncommitted work in progress: the app's ledger and an unrelated file.
+    const mine = readUpgradeLog(app);
+    mine.upgrades['my-note'] = 'in-progress';
+    writeUpgradeLog(app, mine);
+    writeFileSync(join(repo, 'other.txt'), 'my edit\n', 'utf8');
+
+    const result = applyRun(app, {
+      manifestFile: manifestFile(),
+      allowDirty: true,
+      verification: ['git stash -q; git merge -q --no-edit colleague; false'],
+    });
+
+    expect(result.blocked?.notRolledBack).toBeDefined();
+    expect(readUpgradeLog(app).upgrades['their-note']).toBe('adapted');
+  });
+});
+
 describe('rollback never resets over history the run did not make', () => {
   const ledgerFile = () => join(repo, '.nestled', 'upgrade-log.yaml');
 
@@ -584,6 +622,24 @@ describe('rollback never resets over history the run did not make', () => {
 
     expect(result.status).toBe('blocked');
     expect(result.blocked?.notRolledBack).toMatch(/\(note-1\) is no longer in HEAD's history/);
+    expect(entry('note-1')).toBeUndefined();
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+  });
+
+  it('finds the commit a commit-msg hook renamed, and records nothing when a hook then drops it', () => {
+    writeFileSync(join(repo, '.git', 'hooks', 'commit-msg'), '#!/bin/sh\necho "chore: renamed" > "$1"\n', {
+      mode: 0o755,
+    });
+    writeFileSync(
+      join(repo, '.git', 'hooks', 'post-commit'),
+      ['#!/bin/sh', 'git log -1 --format=%s | grep -q renamed || exit 0', 'git reset -q --hard HEAD~1', ''].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const result = apply();
+
+    expect(result.status).toBe('blocked');
+    expect(result.blocked?.notRolledBack).toMatch(/\(note-1\).* no longer in HEAD's history/);
     expect(entry('note-1')).toBeUndefined();
     expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
   });
