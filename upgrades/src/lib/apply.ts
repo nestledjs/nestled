@@ -703,14 +703,22 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     git(root, ['reflog', 'show', '--format=%H%x09%gs', 'HEAD']).stdout.split('\n').filter(Boolean);
   const reflogLength = () => reflogEntries().length;
   /**
-   * The commit the commit step made: the oldest of the reflog entries it added. Staging writes no
-   * reflog entry, so the first one is `git commit`'s own, whatever its subject (a `commit-msg` hook
-   * or an inherited `GIT_REFLOG_ACTION` can change that); later hooks may commit, reset or amend on top.
+   * The commit the commit step made, found by position in the reflog entries it added rather than by
+   * subject (a `commit-msg` hook or an inherited `GIT_REFLOG_ACTION` can change that). Entries that
+   * left HEAD where it was (a pre-commit hook's `reset --soft HEAD`) are skipped; the first that moved
+   * it must be a child of `headBefore`, as `git commit` makes. Anything else is ambiguous: `''`, which
+   * finalization refuses. `undefined` when HEAD never moved (nothing was committed).
    */
-  const commitMadeSince = (before: number): string | undefined => {
+  const commitMadeSince = (before: number, headBefore: string): string | undefined => {
     const entries = reflogEntries();
-    const added = entries.slice(0, Math.max(0, entries.length - before));
-    return added.length ? added[added.length - 1].split('\t')[0] : undefined;
+    const added = entries
+      .slice(0, Math.max(0, entries.length - before))
+      .map((line) => line.split('\t')[0])
+      .reverse();
+    const first = added.find((sha) => sha !== headBefore);
+    if (!first) return undefined;
+    const parent = git(root, ['rev-parse', '--verify', '--quiet', `${first}^`]).stdout.trim();
+    return parent === headBefore ? first : '';
   };
   /** Whether any of `paths` has changes for a commit to take (so the commit step must make one). */
   const hasChangesIn = (paths: string[]) => {
@@ -827,6 +835,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     // HEAD's reflog before the commit: a post-commit hook can move HEAD again before `commitPaths`
     // returns, so the note's own commit is found in the entries the commit step added.
     const reflogBefore = reflogLength();
+    const headBeforeCommit = gitOutput(root, ['rev-parse', '--verify', '--quiet', 'HEAD']);
     const expectCommit = hasChangesIn([...noteTouched]);
     const commit = guarded(() => commitPaths(root, message, [...noteTouched]));
     if (movedAway()) {
@@ -846,10 +855,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     applied.push({ note, entry });
     // The note's commit (or HEAD, when it committed nothing); finalization requires both to still be
     // in HEAD's history, so a hook that dropped the commit it was run for is caught.
-    const made = commitMadeSince(reflogBefore);
+    const made = commitMadeSince(reflogBefore, headBeforeCommit);
     // Something was there to commit, yet no commit can be found (no reflog entry): its survival can't
     // be checked, so finalization refuses.
-    if (made || expectCommit) noteHeads.push({ id: note.id, sha: made ?? '' });
+    if (made !== undefined || expectCommit) noteHeads.push({ id: note.id, sha: made ?? '' });
     noteHeads.push({ id: note.id, sha: gitOutput(root, ['rev-parse', 'HEAD']) });
 
     // A note with no mechanical component at all (pure `intent-only`) still reaches here with
