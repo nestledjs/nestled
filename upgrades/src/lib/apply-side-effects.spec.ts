@@ -567,6 +567,26 @@ describe('rollback never resets over history the run did not make', () => {
     expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
   });
 
+  it('records nothing when a post-commit hook drops the commit it ran for', () => {
+    writeFileSync(
+      join(repo, '.git', 'hooks', 'post-commit'),
+      [
+        '#!/bin/sh',
+        'git log -1 --format=%s | grep -q "Apply Nestled upgrade" || exit 0',
+        'git reset -q --hard HEAD~1',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const result = apply();
+
+    expect(result.status).toBe('blocked');
+    expect(result.blocked?.notRolledBack).toMatch(/\(note-1\) is no longer in HEAD's history/);
+    expect(entry('note-1')).toBeUndefined();
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+  });
+
   it('stops verification at the command that switches branches', () => {
     colleagueBranch();
 
