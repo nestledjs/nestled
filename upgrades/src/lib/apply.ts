@@ -445,18 +445,20 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   const prBase = options.defaultBranch ?? config.defaultBranch ?? 'develop';
   const startBranch = currentBranch(projectDir);
   const detached = !startBranch || startBranch === 'HEAD';
-  if (wantsPR && !options.branch) {
-    if (detached) throw new Error('HEAD is detached; pass --branch to open a PR from an upgrade branch.');
-    if (startBranch === prBase) {
-      throw new Error(`Already on ${prBase}, the PR base; pass --branch to open a PR from an upgrade branch.`);
-    }
-  }
-
   // Work on the checked-out branch: the operator is usually on their own PR branch, and moving them
   // off it is not this command's call. Only an explicit `branch` option switches.
   let branch: string | undefined = detached ? undefined : startBranch;
   if (options.branch) {
     branch = typeof options.branch === 'string' ? options.branch : `nestled-update/${channel}-${pending.ceiling}`;
+  }
+  if (wantsPR) {
+    if (!branch) throw new Error('HEAD is detached; pass --branch to open a PR from an upgrade branch.');
+    if (branch === prBase) {
+      throw new Error(`${branch} is the PR base; open the PR from another branch (--branch <name>).`);
+    }
+  }
+
+  if (options.branch && branch) {
     const startRef = detached ? gitOutput(projectDir, ['rev-parse', 'HEAD']) : startBranch;
     const ledgerFile = logPathFor(projectDir);
     const readLedger = () => (existsSync(ledgerFile) ? readFileSync(ledgerFile, 'utf8') : null);
