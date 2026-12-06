@@ -25,6 +25,7 @@ import { compareReleaseId, Manifest, PackageRelease, UpgradeNote } from './manif
 import {
   advanceBaseline,
   DEFAULT_CHANNEL,
+  Outcome,
   readSiteConfig,
   readUpgradeLog,
   recordOutcomeIfUnset,
@@ -723,7 +724,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
 
   // Only where the ledger has no outcome yet: one already there is the operator's, and stays.
   for (const { note, entry } of applied) {
-    recordOutcomeIfUnset(log, note.id, entry.review ? 'needs-review' : entry.alreadyApplied ? 'superseded' : 'applied');
+    let outcome: Outcome = 'applied';
+    if (entry.review) outcome = 'needs-review';
+    else if (entry.alreadyApplied) outcome = 'superseded';
+    recordOutcomeIfUnset(log, note.id, outcome);
   }
   // Hold the baseline just below reviewReleaseId, not just below `pending.ceiling`: computePending
   // stops re-offering a release once the baseline passes it, terminal-note-status or not (see
