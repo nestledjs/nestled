@@ -43,6 +43,7 @@ import {
   gitOutput,
   hasUncommittedChanges,
   isGitRepo,
+  longLivedBranches,
   NO_HOOKS,
   operationsInProgress,
   PrResult,
@@ -76,6 +77,11 @@ export interface BlockedInfo {
    * `blocked` in the ledger: commit or stash the paths and run again.
    */
   uncommitted?: string[];
+  /**
+   * Set when the rollback was skipped because HEAD held history the run did not make (a step switched
+   * branches, or someone else committed): the run's changes are left in place for the operator.
+   */
+  notRolledBack?: string;
   /**
    * Set when the note itself could not go in mechanically (its patch did not apply, a package bump
    * failed, its area is forked, ...). The note is left pending in the ledger, never written as
@@ -453,9 +459,16 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   }
   if (wantsPR) {
     if (!branch) throw new Error('HEAD is detached; pass --branch to open a PR from an upgrade branch.');
-    if (branch === prBase) {
-      throw new Error(`${branch} is the PR base; open the PR from another branch (--branch <name>).`);
+    // An unattended PR pushes the branch it ran on: never a shared, long-lived one.
+    if (longLivedBranches(projectDir, [prBase]).has(branch)) {
+      const how = options.branch ? 'pass --branch, or --branch <name> with a working branch' : 'pass --branch';
+      throw new Error(`${branch} is a long-lived branch; to open a PR, ${how} to apply on an upgrade branch.`);
     }
+  } else if (!branch) {
+    // Commits on a detached HEAD belong to no branch and are easily lost.
+    throw new Error(
+      'HEAD is detached; check out the branch to apply on, or pass --branch to apply on an upgrade branch.',
+    );
   }
 
   if (options.branch && branch) {
@@ -486,6 +499,11 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     }
   }
   const startCommit = gitOutput(projectDir, ['rev-parse', 'HEAD']);
+  /** The symbolic HEAD the run works on; a step that moves it elsewhere is not the run's to undo. */
+  const headRef = () => gitOutput(root, ['symbolic-ref', '--quiet', 'HEAD']) || 'HEAD';
+  const runRef = headRef();
+  /** Every commit the run made, its own and those its steps (install scripts, hooks, verification) made. */
+  const runCommits = new Set<string>();
   const forked = new Set(options.forkedAreas ?? config.forkedAreas ?? []);
   const changes = new RunChanges(root, startCommit);
   // Our own bookkeeping (the project's `.nestled/`, and the repository root's when the project is a
@@ -510,7 +528,12 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   ]);
   /** User state that could not be put back, and where it was saved instead; reported with any block. */
   const unrecovered: { path: string; savedTo: string }[] = [];
-  const withRecovery = (info: BlockedInfo): BlockedInfo => {
+  /** Set when the rollback found history it can't attribute to the run, and so left everything alone. */
+  let notRolledBack: string | undefined;
+  const withRecovery = (blockedInfo: BlockedInfo): BlockedInfo => {
+    const info = notRolledBack
+      ? { ...blockedInfo, reason: `${blockedInfo.reason} ${notRolledBack}`, notRolledBack }
+      : blockedInfo;
     if (!unrecovered.length) return info;
     const notes = unrecovered.map(({ path, savedTo }) => `could not restore ${path}; its saved state is in ${savedTo}`);
     return { ...info, reason: `${info.reason} Also: ${notes.join('; ')}.` };
@@ -537,6 +560,12 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     // What it left uncommitted, and what it committed (a script, or a hook, can commit too).
     const changed = new Set([...dirtyPaths(root)].filter((path) => !dirtyBefore.has(path) && !isBookkeeping(path)));
     const headAfter = gitOutput(root, ['rev-parse', 'HEAD']);
+    // Commits made on the run's branch during the step are the run's; after a switch to another
+    // branch they are that branch's history, which a rollback must not touch (it refuses, below).
+    if (headBefore && headAfter && headAfter !== headBefore && headRef() === runRef) {
+      const made = git(root, ['rev-list', `${headBefore}..${headAfter}`]).stdout;
+      made.split('\n').filter(Boolean).forEach((sha) => runCommits.add(sha));
+    }
     if (headBefore && headAfter && headAfter !== headBefore) {
       const committed = git(root, ['diff', '--name-only', '-z', '--no-renames', headBefore, headAfter]).stdout;
       for (const path of committed.split('\0').filter(Boolean)) if (!isBookkeeping(path)) changed.add(path);
@@ -559,7 +588,30 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
    * Undo the run: drop its commits and put back exactly the paths it touched. Every other file,
    * including everything uncommitted at the start of an `--allow-dirty` run, is left as it is.
    */
+  /**
+   * Why the run's history can't safely be undone, or null when it can: HEAD must still be the branch
+   * the run started on, descend from `startCommit`, and hold nothing since then but the run's commits.
+   */
+  const foreignHistory = (): string | null => {
+    if (!startCommit) return null;
+    const ref = headRef();
+    if (ref !== runRef) return `HEAD moved from ${runRef} to ${ref} during the run.`;
+    if (git(root, ['merge-base', '--is-ancestor', startCommit, 'HEAD']).status !== 0) {
+      return `HEAD no longer descends from ${startCommit}, where the run started.`;
+    }
+    const since = git(root, ['rev-list', `${startCommit}..HEAD`]).stdout.split('\n').filter(Boolean);
+    const foreign = since.filter((sha) => !runCommits.has(sha));
+    return foreign.length ? `${foreign.join(', ')} ${foreign.length === 1 ? 'is a commit' : 'are commits'} the run did not make.` : null;
+  };
+
   const rollback = () => {
+    // Never reset over history that isn't the run's: report it and leave the tree for the operator.
+    const foreign = foreignHistory();
+    if (foreign) {
+      notRolledBack = `Nothing was rolled back: ${foreign} Review the branch and working tree, and undo the run's commits by hand.`;
+      unrecovered.push(...restoreChangedFiles(root, bookkeepingAtStart).unrecovered);
+      return;
+    }
     // None was in progress at the start, so any merge (or similar) a step left behind is the run's.
     quitOperations(root);
     if (startedClean && startCommit) {

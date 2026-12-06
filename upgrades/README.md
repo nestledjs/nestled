@@ -60,16 +60,33 @@ usually your own PR branch. It's the step that moves `baselineRelease` and
 
 - **It works on the checked-out branch.** It never switches, creates or checks
   out a branch unless you pass `--branch` (`nestled-update/<channel>-<ceiling>`)
-  or `--branch <name>`. Notes it applies are committed on the current branch, and
-  a failed run rolls back only the commits it made itself. If `--branch` names
-  an existing branch whose ledger differs from the current one, `apply` switches
-  back and stops before doing anything. `--pr` without `--branch` opens the PR
-  from the current branch, and it's refused up front on a detached HEAD or on
-  the PR base branch itself.
+  or `--branch <name>`. This changed in 0.4.0: earlier versions always switched
+  to `nestled-update/<channel>-<ceiling>`. On any run where notes are still
+  pending, including a later run after you've recorded some outcomes, `apply`
+  applies them and commits each one on the current branch.
+- **It refuses up front what it couldn't finish cleanly.** Before applying or
+  recording anything, it stops with an error:
+  - on a detached HEAD without `--branch` (check out a branch, or pass `--branch`);
+  - with `--pr` (or `autoPR`) on a long-lived branch: the PR base, `main`,
+    `master`, `develop`, `staging`, or origin's default branch. Pass `--branch`
+    to open the PR from an upgrade branch;
+  - with `--branch` naming an existing branch whose ledger differs from the
+    current one. It switches back and changes nothing.
+- **It rolls back only its own work.** A failed run undoes the commits it and its
+  steps made on the run's branch, and puts back exactly the paths it touched.
+  If HEAD holds anything else by then (a step switched branches, or a commit
+  appeared that the run didn't make), it doesn't reset at all: it reports what
+  it found and leaves the branch and working tree for you. Only this project's
+  `.nestled/` (and the repository root's) count as bookkeeping. Another
+  project's uncommitted `.nestled/` in the same repository is uncommitted work
+  like any other, so a run needs `--allow-dirty` and leaves it alone.
 - **It never overwrites an outcome already in the ledger.** An outcome you
   recorded in `.nestled/upgrade-log.yaml`, terminal or not, stays exactly as you
   wrote it. `apply` records an outcome (`applied`, `superseded`, `needs-review`,
-  `not-applicable`) only for a note that has none yet.
+  `not-applicable`) only for a note that has none yet. A note you've given a
+  non-terminal status (such as `in-progress` or `pending-release`) is still
+  applied when it's pending, but `apply` never marks it terminal. Set its
+  outcome yourself, or the baseline stays below its release.
 - **It never writes `blocked`.** If a note's patch doesn't apply cleanly, a
   package bump fails, verification fails, or the note touches a forked area, the
   run is rolled back and the note is reported as *needing adaptation*. It stays
@@ -77,13 +94,13 @@ usually your own PR branch. It's the step that moves `baselineRelease` and
   then record the outcome yourself: `adapted`, `skipped`, `superseded`,
   `not-applicable`, or `blocked` if it really can't go in. A note you've recorded
   as `blocked` is never re-attempted.
-- **It always advances the baseline as far as it can.** On every run, including
-  one that stops at a note needing adaptation, the baseline moves past each
-  release whose notes all have a terminal outcome (`applied`, `adapted`,
-  `skipped`, `superseded`, `not-applicable`), and stops at the first release
-  that still has unfinished work. When everything up to the channel pointer is
-  terminal, `apply` makes no commits and only updates the ledger; commit that
-  change on your branch.
+- **It advances the baseline as far as it can.** On every run that gets past the
+  up-front refusals above, including one that stops at a note needing
+  adaptation, the baseline moves past each release whose notes all have a
+  terminal outcome (`applied`, `adapted`, `skipped`, `superseded`,
+  `not-applicable`), and stops at the first release that still has unfinished
+  work. When everything up to the channel pointer is terminal, `apply` makes no
+  commits and only updates the ledger; commit that change on your branch.
 
 ```bash
 npx @nestledjs/upgrades apply --project .     # record-then-advance, on your branch

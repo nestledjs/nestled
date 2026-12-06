@@ -32,18 +32,42 @@ export function isGitRepo(cwd: string): boolean {
 }
 
 /**
- * Uncommitted changes, ignoring our own `.nestled/` bookkeeping. Throws when git cannot say: an
- * unknown state must never be taken for a clean one, since a clean start permits `reset --hard`.
+ * Uncommitted changes, ignoring only the bookkeeping `apply` snapshots and restores around a rollback:
+ * the project's own `.nestled/` (the one in `cwd`, resolved relative to the repository root) and the
+ * repository root's. Another project's `.nestled/` in the same repository is someone's uncommitted
+ * work like any other file: a clean start permits `reset --hard`, which would wipe it. Throws when
+ * git cannot say: an unknown state must never be taken for a clean one.
  */
 export function hasUncommittedChanges(cwd: string): boolean {
+  const prefix = git(cwd, ['rev-parse', '--show-prefix']);
+  if (prefix.status !== 0) throw new Error(`Unable to locate the project in its repository: ${prefix.stderr}`);
+  const bookkeeping = [`${prefix.stdout.trim()}.nestled/`, '.nestled/'];
   // Untracked files count whatever `status.showUntrackedFiles` says: they are the user's work too.
-  // Submodule `ignore` settings must not hide edits inside a submodule either.
-  const result = git(cwd, ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none']);
+  // Submodule `ignore` settings must not hide edits inside a submodule either. Paths come back
+  // relative to the repository root, unquoted, with `-z`.
+  const result = git(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignore-submodules=none']);
   if (result.status !== 0) throw new Error(`Unable to read the working tree status: ${result.stderr || result.stdout}`);
-  return result.stdout
-    .split('\n')
-    .filter(Boolean)
-    .some((line) => !line.includes('.nestled/'));
+  const entries = result.stdout.split('\0');
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.length < 4) continue;
+    const paths = [entry.slice(3)];
+    // `XY new\0old\0`: a rename or copy carries its source as the next entry.
+    if (/[RC]/.test(entry.slice(0, 2)) && entries[i + 1]) paths.push(entries[++i]);
+    if (paths.some((path) => !bookkeeping.some((dir) => path.startsWith(dir)))) return true;
+  }
+  return false;
+}
+
+/** Branches that live on and are shared: never the head of an unattended upgrade PR. */
+const LONG_LIVED_BRANCHES = ['main', 'master', 'develop', 'staging'];
+
+/** Long-lived branch names for this repository: the usual ones, `extra`, and origin's default branch. */
+export function longLivedBranches(cwd: string, extra: string[] = []): Set<string> {
+  const names = new Set([...LONG_LIVED_BRANCHES, ...extra]);
+  const originHead = gitOutput(cwd, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
+  if (originHead.startsWith('origin/')) names.add(originHead.slice('origin/'.length));
+  return names;
 }
 
 export function currentBranch(cwd: string): string {
