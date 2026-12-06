@@ -27,7 +27,7 @@ import {
   DEFAULT_CHANNEL,
   readSiteConfig,
   readUpgradeLog,
-  setOutcome,
+  recordOutcomeIfUnset,
   SiteConfig,
   UpgradeLog,
   writeUpgradeLog,
@@ -36,6 +36,7 @@ import { computePending, PendingResult } from './pending';
 import { resolveFeed, ResolveFeedOptions } from './feed';
 import {
   checkoutBranch,
+  currentBranch,
   git,
   gitOutput,
   hasUncommittedChanges,
@@ -72,6 +73,12 @@ export interface BlockedInfo {
    * `blocked` in the ledger: commit or stash the paths and run again.
    */
   uncommitted?: string[];
+  /**
+   * Set when the note itself could not go in mechanically (its patch did not apply, a package bump
+   * failed, its area is forked, ...). The note is left pending in the ledger, never written as
+   * `blocked`: adapt it by intent, then record the outcome by hand.
+   */
+  needsAdaptation?: boolean;
 }
 
 export interface VerificationResult {
@@ -84,6 +91,7 @@ export interface VerificationResult {
 export interface ApplyRunResult {
   status: RunStatus;
   channel: string;
+  /** The branch the run worked on: the checked-out branch, unless `branch` asked for another. */
   branch?: string;
   applied: AppliedNote[];
   blocked?: BlockedInfo;
@@ -93,6 +101,12 @@ export interface ApplyRunResult {
 }
 
 export interface ApplyOptions extends ResolveFeedOptions {
+  /**
+   * Work on a dedicated branch instead of the checked-out one: `true` for
+   * `nestled-update/<channel>-<ceiling>`, or a branch name. Created if missing, then checked out.
+   * Without it, `apply` never changes the checked-out branch.
+   */
+  branch?: boolean | string;
   allowDirty?: boolean;
   autoPR?: boolean;
   verification?: string[];
@@ -338,11 +352,13 @@ function prBody(applied: AppliedNote[], channel: string, ceiling?: string): stri
 
 /**
  * Apply every pending upgrade for this clone's channel, all-or-nothing per run:
- * notes are applied and committed one at a time onto a dedicated branch; the
- * first note that cannot be applied cleanly, or a failing verification run,
- * rolls the branch back to where it started and records the blocker for manual
- * adaptation. On success, per-note outcomes are recorded and the baseline is
- * advanced across every fully-completed release.
+ * notes are applied and committed one at a time onto the checked-out branch (or,
+ * only when `options.branch` asks for it, a dedicated one); the first note that
+ * cannot be applied cleanly, or a failing verification run, rolls the run's own
+ * commits back and reports the note as needing adaptation. It stays pending in
+ * the ledger: `apply` records outcomes only for notes the ledger has none for, and
+ * never writes `blocked`. On every path the baseline is advanced across each
+ * release whose notes are all terminal.
  */
 export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyRunResult {
   const config: SiteConfig = readSiteConfig(projectDir);
@@ -352,24 +368,31 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
 
   const feed = resolveFeed(projectDir, log, options);
   const pending = computePending(feed.manifest, log);
+  /**
+   * Carry the baseline past every release whose notes are all terminal in the ledger, recorded by
+   * hand (adapted, skipped, ...) or by this run, stopping at the first with unfinished work. Done
+   * on every path, a held or failed run included: the releases before the stuck one are finished.
+   * Only within a published channel: with no ceiling, nothing may advance (fail safe).
+   */
+  const advance = () => {
+    if (pending.ceiling) advanceBaseline(log, releasesForBaseline(feed.manifest, pending));
+  };
   if (pending.notes.length === 0) {
-    // Nothing left to apply, but releases whose notes were all recorded terminal by hand (adapted,
-    // skipped, ...) still need the baseline carried past them.
-    // Only within a published channel: with no ceiling, nothing may advance (fail safe).
-    if (pending.ceiling) {
-      const previousBaseline = log.template.baselineRelease;
-      advanceBaseline(log, releasesForBaseline(feed.manifest, pending));
-      if (log.template.baselineRelease !== previousBaseline) writeUpgradeLog(projectDir, log);
-    }
+    const previousBaseline = log.template.baselineRelease;
+    advance();
+    if (log.template.baselineRelease !== previousBaseline) writeUpgradeLog(projectDir, log);
     return { status: 'up-to-date', channel, applied: [], baselineRelease: log.template.baselineRelease };
   }
 
-  // A note already recorded as blocked waits for a person: it was tried, or deliberately held, and
-  // re-attempting it unattended would redo exactly what was refused. Stop before creating a branch or
-  // touching the working tree (the feed itself has already been read, which may have fetched); the
-  // ledger entry is resolved by hand-editing it to a terminal outcome, as with `needs-review`.
+  // A note the operator recorded as blocked waits for a person: re-attempting it unattended would
+  // redo exactly what was refused. Stop before touching git or the working tree (the feed itself has
+  // already been read, which may have fetched); the ledger entry is resolved by hand-editing it to a
+  // terminal outcome, as with `needs-review`. Earlier releases that are complete still advance.
   const held = pending.notes.find((note) => note.status === 'blocked');
   if (held && held === pending.notes[0]) {
+    const previousBaseline = log.template.baselineRelease;
+    advance();
+    if (log.template.baselineRelease !== previousBaseline) writeUpgradeLog(projectDir, log);
     return {
       status: 'blocked',
       channel,
@@ -380,7 +403,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   }
 
   if (!isGitRepo(projectDir)) {
-    throw new Error('Project is not a git repository; cannot create an upgrade branch.');
+    throw new Error('Project is not a git repository; cannot apply upgrades.');
   }
   const startedClean = !hasUncommittedChanges(projectDir);
   if (!startedClean && !options.allowDirty) {
@@ -413,10 +436,18 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     throw new Error(`A git operation is in progress (${inProgress.join(', ')}); finish or abort it first.`);
   }
 
-  const branch = `nestled-update/${channel}-${pending.ceiling}`;
-  // Switch branches without running hooks: on a dirty tree one could rewrite the user's work, and on
-  // any tree it could create files before the run starts tracking what it changes.
-  checkoutBranch(projectDir, branch, { hooks: false });
+  // Work on the checked-out branch: the operator is usually on their own PR branch, and moving them
+  // off it is not this command's call. Only an explicit `branch` option switches.
+  let branch: string | undefined;
+  if (options.branch) {
+    branch = typeof options.branch === 'string' ? options.branch : `nestled-update/${channel}-${pending.ceiling}`;
+    // Switch branches without running hooks: on a dirty tree one could rewrite the user's work, and on
+    // any tree it could create files before the run starts tracking what it changes.
+    checkoutBranch(projectDir, branch, { hooks: false });
+  } else {
+    const current = currentBranch(projectDir);
+    branch = current && current !== 'HEAD' ? current : undefined;
+  }
   const startCommit = gitOutput(projectDir, ['rev-parse', 'HEAD']);
   const forked = new Set(options.forkedAreas ?? config.forkedAreas ?? []);
   const changes = new RunChanges(root, startCommit);
@@ -526,7 +557,11 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
       break;
     }
     if (note.area && forked.has(note.area)) {
-      blocked = { id: note.id, reason: `Area "${note.area}" is marked forked; review intent before applying.` };
+      blocked = {
+        id: note.id,
+        reason: `Area "${note.area}" is marked forked; review intent before applying.`,
+        needsAdaptation: true,
+      };
       break;
     }
     const entry: AppliedNote = { id: note.id, title: note.title, delivery: note.delivery };
@@ -536,7 +571,11 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
       const plan = planPackageReleases(projectDir, note);
       // An install writes through a linked lockfile to a file elsewhere, which no rollback could find.
       if (plan.lockfile && (lstatSync(plan.lockfile).isSymbolicLink() || throughLink(projectDir, plan.lockfile))) {
-        blocked = { id: note.id, reason: `${fromAbsolute(plan.lockfile)} is a symlink; update the lockfile by hand.` };
+        blocked = {
+          id: note.id,
+          reason: `${fromAbsolute(plan.lockfile)} is a symlink; update the lockfile by hand.`,
+          needsAdaptation: true,
+        };
         break;
       }
       const targets = packageTargets(plan).map(fromAbsolute);
@@ -550,11 +589,11 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
       blocked = uncommittedBlock(note.id, clobbered);
       if (blocked) break;
       if (result.status === 'blocked') {
-        blocked = { id: note.id, reason: result.reason ?? 'Package release blocked.' };
+        blocked = { id: note.id, reason: result.reason ?? 'Package release blocked.', needsAdaptation: true };
         break;
       }
       if (result.status === 'not-applicable' && !includesPatch(note)) {
-        setOutcome(log, note.id, 'not-applicable');
+        recordOutcomeIfUnset(log, note.id, 'not-applicable');
         continue;
       }
       entry.packageUpdated = result.updated;
@@ -562,12 +601,12 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
 
     if (includesPatch(note)) {
       if (!note.patch) {
-        blocked = { id: note.id, reason: 'Note declares a code patch but has no patch reference.' };
+        blocked = { id: note.id, reason: 'Note declares a code patch but has no patch reference.', needsAdaptation: true };
         break;
       }
       const diff = feed.readPatch(note.patch);
       if (diff == null) {
-        blocked = { id: note.id, reason: `Patch not found in feed: ${note.patch}` };
+        blocked = { id: note.id, reason: `Patch not found in feed: ${note.patch}`, needsAdaptation: true };
         break;
       }
       const paths = patchPaths(diff, PATCH_EXCLUDES).filter((path) => path.startsWith(prefix));
@@ -586,6 +625,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
           id: note.id,
           reason: 'Patch did not apply cleanly; intent-based adaptation required.',
           output: patch.output,
+          needsAdaptation: true,
         };
         break;
       }
@@ -603,7 +643,11 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     blocked = uncommittedBlock(note.id, commit.clobbered);
     if (blocked) break;
     if (!commit.result) {
-      blocked = { id: note.id, reason: 'Committing the upgrade failed; a commit hook may have rejected it.' };
+      blocked = {
+        id: note.id,
+        reason: 'Committing the upgrade failed; a commit hook may have rejected it.',
+        needsAdaptation: true,
+      };
       break;
     }
     applied.push({ note, entry });
@@ -620,8 +664,9 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
 
   if (blocked) {
     rollback();
-    // Held back only by the user's uncommitted work: not a problem with the upgrade, so not recorded.
-    if (!blocked.uncommitted) setOutcome(log, blocked.id, 'blocked');
+    // Never recorded as `blocked`: whether the note can go in is the operator's call. It stays pending
+    // (or keeps whatever outcome the operator already gave it) and is reported as needing adaptation.
+    advance();
     writeUpgradeLog(projectDir, log);
     return {
       status: 'blocked',
@@ -645,7 +690,8 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   const failed = verification.find((item) => item.status !== 0);
   if (failed) {
     rollback();
-    for (const { note } of applied) setOutcome(log, note.id, 'blocked');
+    // The run's notes were rolled back; they stay pending rather than being recorded as `blocked`.
+    advance();
     writeUpgradeLog(projectDir, log);
     return {
       status: 'verification-failed',
@@ -662,6 +708,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   const verificationBlock = uncommittedBlock(commands.join('; '), guardedVerification?.clobbered ?? []);
   if (verificationBlock) {
     rollback();
+    advance();
     writeUpgradeLog(projectDir, log);
     return {
       status: 'blocked',
@@ -674,8 +721,9 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     };
   }
 
+  // Only where the ledger has no outcome yet: one already there is the operator's, and stays.
   for (const { note, entry } of applied) {
-    setOutcome(log, note.id, entry.review ? 'needs-review' : entry.alreadyApplied ? 'superseded' : 'applied');
+    recordOutcomeIfUnset(log, note.id, entry.review ? 'needs-review' : entry.alreadyApplied ? 'superseded' : 'applied');
   }
   // Hold the baseline just below reviewReleaseId, not just below `pending.ceiling`: computePending
   // stops re-offering a release once the baseline passes it, terminal-note-status or not (see
@@ -691,12 +739,19 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
 
   let pr: PrResult | undefined;
   if ((options.autoPR ?? config.autoPR) && applied.length) {
-    pr = pushAndCreatePR(projectDir, {
-      branch,
-      base: options.defaultBranch ?? config.defaultBranch ?? 'develop',
-      title: `Nestled upgrades up to ${pending.ceiling}`,
-      body: prBody(applied.map((a) => a.entry), channel, pending.ceiling),
-    });
+    const base = options.defaultBranch ?? config.defaultBranch ?? 'develop';
+    if (!branch) {
+      pr = { status: 'blocked', reason: 'HEAD is detached; pass --branch to open a PR from an upgrade branch.' };
+    } else if (branch === base) {
+      pr = { status: 'blocked', reason: `Already on ${base}; pass --branch to open a PR from an upgrade branch.` };
+    } else {
+      pr = pushAndCreatePR(projectDir, {
+        branch,
+        base,
+        title: `Nestled upgrades up to ${pending.ceiling}`,
+        body: prBody(applied.map((a) => a.entry), channel, pending.ceiling),
+      });
+    }
   }
 
   return {

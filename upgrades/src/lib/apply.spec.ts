@@ -143,11 +143,12 @@ describe('applyRun', () => {
     const log = readUpgradeLog(repo);
     expect(log.upgrades['note-1']).toBe('applied');
     expect(log.template.baselineRelease).toBe('2026.02.0');
-    // the change is committed on the upgrade branch
-    expect(git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim()).toBe('nestled-update/stable-2026.02.0');
+    // the change is committed on the branch that was checked out; no other branch is made
+    expect(git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim()).toBe(result.branch);
+    expect(git(repo, ['branch', '--list', 'nestled-update/*']).trim()).toBe('');
   });
 
-  it('rolls back cleanly and blocks when a patch does not apply', () => {
+  it('rolls back cleanly and leaves the note pending when a patch does not apply', () => {
     // build the diff against "hello", then change the file so the context no longer matches
     const diff = makeDiff('hello.txt', 'hello world\n');
     writeFileSync(join(feedDir, 'patches', 'change.diff'), diff, 'utf8');
@@ -168,7 +169,9 @@ describe('applyRun', () => {
     expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('completely different\n');
 
     const log = readUpgradeLog(repo);
-    expect(log.upgrades['note-1']).toBe('blocked');
+    // reported as needing adaptation, never written as blocked
+    expect(result.blocked?.needsAdaptation).toBe(true);
+    expect(log.upgrades['note-1']).toBeUndefined();
     // baseline did not advance
     expect(log.template.baselineRelease).toBe('2026.01.0');
   });
@@ -443,7 +446,7 @@ describe('applyRun --allow-dirty', () => {
     // the 3-way attempt's conflict markers are gone
     expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('completely different\n');
     expect(status('hello.txt')).toBe('');
-    expect(readUpgradeLog(repo).upgrades['note-1']).toBe('blocked');
+    expect(readUpgradeLog(repo).upgrades['note-1']).toBeUndefined();
   });
 
   it('keeps an unrelated uncommitted edit when a patch without a 3-way base fails', () => {
@@ -709,10 +712,15 @@ describe('applyRun --allow-dirty with third-party steps and layouts', () => {
     expect(readFileSync(join(project, 'file.txt'), 'utf8')).toBe('base\nmine\n');
   });
 
-  function runWithVerification(command: string) {
+  function runWithVerification(command: string, extra: { branch?: boolean | string } = {}) {
     writeFileSync(join(feedDir, 'patches', 'change.diff'), makeDiff('hello.txt', 'hello world\n'), 'utf8');
     writeManifest('2026.02.0', '2026.02.0');
-    return applyRun(repo, { manifestFile: join(feedDir, 'manifest.yaml'), verification: [command], allowDirty: true });
+    return applyRun(repo, {
+      manifestFile: join(feedDir, 'manifest.yaml'),
+      verification: [command],
+      allowDirty: true,
+      ...extra,
+    });
   }
 
   it('puts back the staged version of a partially staged file that a step re-stages', () => {
@@ -1096,14 +1104,14 @@ describe('applyRun --allow-dirty with third-party steps and layouts', () => {
     expect(readFileSync(join(repo, 'draft.md'), 'utf8')).toBe('private draft\n');
   });
 
-  it('switches branches without a post-checkout hook rewriting the user’s files', () => {
+  it('switches branches (--branch) without a post-checkout hook rewriting the user’s files', () => {
     writeFileSync(
       join(repo, '.git', 'hooks', 'post-checkout'),
       '#!/bin/sh\n[ "$3" = "1" ] && echo hooked > docs/notes.md\nexit 0\n',
       { mode: 0o755 },
     );
 
-    const result = runWithVerification('true');
+    const result = runWithVerification('true', { branch: true });
 
     expect(result.status).toBe('applied');
     expect(readFileSync(join(repo, 'docs', 'notes.md'), 'utf8')).toBe(USER_NOTES);
@@ -1267,7 +1275,7 @@ describe('applyRun on a clean tree', () => {
     expect(result.status).toBe('blocked');
     expect(git(repo, ['rev-parse', 'HEAD']).trim()).toBe(start);
     expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello\n');
-    expect(readUpgradeLog(repo).upgrades['note-1']).toBe('blocked');
+    expect(readUpgradeLog(repo).upgrades['note-1']).toBeUndefined();
     expect(existsSync(join(repo, 'generated.txt'))).toBe(false);
   });
 
@@ -1460,7 +1468,7 @@ describe('applyRun on a clean tree', () => {
     expect(existsSync(join(repo, '.nestled', 'config.yaml'))).toBe(false);
   });
 
-  it('runs no post-checkout hook when switching to the upgrade branch', () => {
+  it('runs no post-checkout hook when switching to the upgrade branch (--branch)', () => {
     writeFileSync(join(feedDir, 'patches', 'change.diff'), makeDiff('hello.txt', 'hello world\n'), 'utf8');
     writeManifest('2026.02.0', '2026.02.0');
     writeFileSync(
@@ -1469,7 +1477,11 @@ describe('applyRun on a clean tree', () => {
       { mode: 0o755 },
     );
 
-    const result = applyRun(repo, { manifestFile: join(feedDir, 'manifest.yaml'), verification: ['false'] });
+    const result = applyRun(repo, {
+      manifestFile: join(feedDir, 'manifest.yaml'),
+      verification: ['false'],
+      branch: true,
+    });
 
     expect(result.status).toBe('verification-failed');
     expect(existsSync(join(repo, 'generated.txt'))).toBe(false);

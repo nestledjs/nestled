@@ -1,0 +1,360 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { applyRun } from './apply';
+import { initBaseline, LedgerEntry, readUpgradeLog, writeUpgradeLog } from './baseline';
+import { run } from './cli';
+
+/**
+ * `apply` is what an operator runs on their own PR branch, after recording outcomes by hand, to move
+ * the baseline forward. It must not move them off that branch, and must not write outcomes over
+ * theirs, or `blocked` of its own accord.
+ */
+
+function git(cwd: string, args: string[]): string {
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
+  if ((result.status ?? 1) !== 0) throw new Error(`git ${args.join(' ')}: ${result.stderr}`);
+  return result.stdout ?? '';
+}
+
+const WORK_BRANCH = 'feature/record-upgrade-outcomes';
+
+let repo: string;
+let feedDir: string;
+
+const manifestFile = () => join(feedDir, 'manifest.yaml');
+const headBranch = () => git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+const headCommit = () => git(repo, ['rev-parse', 'HEAD']).trim();
+const branches = () =>
+  git(repo, ['branch', '--format=%(refname:short)'])
+    .split('\n')
+    .filter(Boolean);
+const entry = (id: string) => readUpgradeLog(repo).upgrades[id];
+
+/** Write `file` as `contents`, capture the diff into the feed as `patch`, then put the file back. */
+function patchFor(patch: string, file: string, contents: string): void {
+  const before = readFileSync(join(repo, file), 'utf8');
+  writeFileSync(join(repo, file), contents, 'utf8');
+  writeFileSync(join(feedDir, 'patches', patch), git(repo, ['diff', '--', file]), 'utf8');
+  writeFileSync(join(repo, file), before, 'utf8');
+}
+
+interface FeedRelease {
+  id: string;
+  commit: string;
+  notes: { id: string; patch: string }[];
+}
+
+function writeFeed(ceiling: string, releases: FeedRelease[]): void {
+  const lines = ['schemaVersion: 1', 'channels:', `  stable: "${ceiling}"`, 'releases:'];
+  for (const release of releases) {
+    lines.push(`  - id: "${release.id}"`, `    templateCommit: ${release.commit}`, '    notes:');
+    for (const note of release.notes) {
+      lines.push(
+        `      - id: ${note.id}`,
+        `        title: ${note.id}`,
+        '        delivery: code-patch',
+        `        patch: patches/${note.patch}`,
+      );
+    }
+  }
+  writeFileSync(manifestFile(), `${lines.join('\n')}\n`, 'utf8');
+}
+
+/** Record outcomes in the ledger the way an operator does, and commit them on their branch. */
+function recordByHand(entries: Record<string, LedgerEntry>): void {
+  const log = readUpgradeLog(repo);
+  Object.assign(log.upgrades, entries);
+  writeUpgradeLog(repo, log);
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'record upgrade outcomes']);
+}
+
+/** Make `hello.txt` diverge so a patch built against `hello` no longer applies. */
+function divergeHello(): void {
+  writeFileSync(join(repo, 'hello.txt'), 'completely different\n', 'utf8');
+  git(repo, ['commit', '-q', '-am', 'local product change']);
+}
+
+const apply = (extra: Parameters<typeof applyRun>[1] = {}) =>
+  applyRun(repo, { manifestFile: manifestFile(), verification: [], ...extra });
+
+beforeEach(() => {
+  repo = mkdtempSync(join(tmpdir(), 'nestled-repo-'));
+  feedDir = mkdtempSync(join(tmpdir(), 'nestled-feed-'));
+  mkdirSync(join(feedDir, 'patches'), { recursive: true });
+  git(repo, ['init', '-q', '-b', 'develop']);
+  git(repo, ['config', 'user.email', 'test@example.com']);
+  git(repo, ['config', 'user.name', 'Test']);
+  git(repo, ['config', 'commit.gpgsign', 'false']);
+  writeFileSync(join(repo, 'hello.txt'), 'hello\n', 'utf8');
+  writeFileSync(join(repo, 'other.txt'), 'other\n', 'utf8');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  initBaseline(repo, { at: '2026.01.0', channel: 'stable' });
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'baseline']);
+  // The operator's own PR branch, where they record outcomes and run apply.
+  git(repo, ['checkout', '-q', '-b', WORK_BRANCH]);
+  patchFor('hello.diff', 'hello.txt', 'hello world\n');
+  patchFor('other.diff', 'other.txt', 'other world\n');
+});
+
+afterEach(() => {
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(feedDir, { recursive: true, force: true });
+});
+
+describe('apply leaves the checked-out branch alone', () => {
+  it('applies on the current branch and creates no other branch', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+
+    const result = apply();
+
+    expect(result.status).toBe('applied');
+    expect(result.branch).toBe(WORK_BRANCH);
+    expect(headBranch()).toBe(WORK_BRANCH);
+    expect(branches().sort()).toEqual(['develop', WORK_BRANCH].sort());
+    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello world\n');
+    expect(git(repo, ['log', '-1', '--format=%s']).trim()).toBe('Apply Nestled upgrade note-1');
+  });
+
+  it('stays on the current branch when a patch fails', () => {
+    divergeHello();
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    const start = headCommit();
+
+    const result = apply();
+
+    expect(result.status).toBe('blocked');
+    expect(headBranch()).toBe(WORK_BRANCH);
+    expect(headCommit()).toBe(start);
+    expect(branches().sort()).toEqual(['develop', WORK_BRANCH].sort());
+  });
+
+  it('stays on the current branch when verification fails', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    const start = headCommit();
+
+    const result = apply({ verification: ['false'] });
+
+    expect(result.status).toBe('verification-failed');
+    expect(headBranch()).toBe(WORK_BRANCH);
+    expect(headCommit()).toBe(start);
+    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello\n');
+  });
+
+  it('stays on the current branch through the CLI, as operators run it', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      expect(run(['apply', '--project', repo, '--manifest', manifestFile()])).toBe(0);
+    } finally {
+      log.mockRestore();
+    }
+    expect(headBranch()).toBe(WORK_BRANCH);
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.02.0');
+  });
+
+  it('switches to nestled-update/<channel>-<ceiling> only when --branch is given', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+
+    const result = apply({ branch: true });
+
+    expect(result.status).toBe('applied');
+    expect(result.branch).toBe('nestled-update/stable-2026.02.0');
+    expect(headBranch()).toBe('nestled-update/stable-2026.02.0');
+  });
+
+  it('switches to a named branch when --branch <name> is given', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+
+    const result = apply({ branch: 'chore/nestled-upgrades' });
+
+    expect(result.branch).toBe('chore/nestled-upgrades');
+    expect(headBranch()).toBe('chore/nestled-upgrades');
+  });
+});
+
+describe('apply never overwrites an outcome already in the ledger', () => {
+  it('keeps a non-terminal outcome on a note it applies', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    recordByHand({ 'note-1': { status: 'pending-release', notes: 'Waiting on a package publish.' } });
+
+    apply();
+
+    expect(entry('note-1')).toEqual({ status: 'pending-release', notes: 'Waiting on a package publish.' });
+  });
+
+  it('keeps an operator outcome on a note whose patch fails', () => {
+    divergeHello();
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    recordByHand({ 'note-1': { status: 'in-progress', notes: 'Adapting by hand on this branch.' } });
+
+    apply();
+
+    expect(entry('note-1')).toEqual({ status: 'in-progress', notes: 'Adapting by hand on this branch.' });
+  });
+
+  it('leaves a terminal outcome as written and applies only the notes without one', () => {
+    writeFeed('2026.02.0', [
+      {
+        id: '2026.02.0',
+        commit: 'c2',
+        notes: [
+          { id: 'note-1', patch: 'hello.diff' },
+          { id: 'note-2', patch: 'other.diff' },
+        ],
+      },
+    ]);
+    recordByHand({ 'note-1': { status: 'adapted', notes: 'Kept our own greeting.' } });
+
+    apply();
+
+    expect(entry('note-1')).toEqual({ status: 'adapted', notes: 'Kept our own greeting.' });
+    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello\n');
+    expect(entry('note-2')).toBe('applied');
+  });
+});
+
+describe('a note whose patch fails stays pending', () => {
+  it('is reported as needing adaptation and not written as blocked', () => {
+    divergeHello();
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+
+    const result = apply();
+
+    expect(result.status).toBe('blocked');
+    expect(result.blocked?.id).toBe('note-1');
+    expect(result.blocked?.needsAdaptation).toBe(true);
+    expect(result.blocked?.reason).toContain('intent-based adaptation required');
+    expect(entry('note-1')).toBeUndefined();
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+  });
+
+  it('is offered again on the next run rather than held', () => {
+    divergeHello();
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    apply();
+
+    const again = apply();
+
+    expect(again.blocked?.reason).toContain('did not apply cleanly');
+    expect(entry('note-1')).toBeUndefined();
+  });
+
+  it('is not written as blocked when verification fails', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+
+    const result = apply({ verification: ['false'] });
+
+    expect(result.status).toBe('verification-failed');
+    expect(entry('note-1')).toBeUndefined();
+  });
+
+  it('still respects a note the operator recorded as blocked', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    recordByHand({ 'note-1': { status: 'blocked', notes: 'Held on purpose.' } });
+    const start = headCommit();
+
+    const result = apply();
+
+    expect(result.status).toBe('blocked');
+    expect(headCommit()).toBe(start);
+    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello\n');
+    expect(entry('note-1')).toEqual({ status: 'blocked', notes: 'Held on purpose.' });
+  });
+});
+
+describe('baseline advancement', () => {
+  it('moves past every release whose notes are all terminal, with no commit and no branch change', () => {
+    writeFeed('2026.03.0', [
+      { id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] },
+      { id: '2026.03.0', commit: 'c3', notes: [{ id: 'note-2', patch: 'other.diff' }] },
+    ]);
+    recordByHand({ 'note-1': { status: 'adapted' }, 'note-2': 'not-applicable' });
+    const start = headCommit();
+
+    const result = apply();
+
+    expect(result.status).toBe('up-to-date');
+    expect(result.baselineRelease).toBe('2026.03.0');
+    const log = readUpgradeLog(repo);
+    expect(log.template.baselineRelease).toBe('2026.03.0');
+    expect(log.template.lastReviewedCommit).toBe('c3');
+    expect(headBranch()).toBe(WORK_BRANCH);
+    expect(headCommit()).toBe(start);
+    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello\n');
+  });
+
+  it('accepts every terminal outcome', () => {
+    const outcomes = ['applied', 'adapted', 'skipped', 'superseded', 'not-applicable'] as const;
+    writeFeed(
+      '2026.02.0',
+      [{ id: '2026.02.0', commit: 'c2', notes: outcomes.map((o) => ({ id: `note-${o}`, patch: 'hello.diff' })) }],
+    );
+    recordByHand(Object.fromEntries(outcomes.map((o) => [`note-${o}`, o])));
+
+    expect(apply().baselineRelease).toBe('2026.02.0');
+  });
+
+  it('stops at the first release with a note that has no terminal outcome', () => {
+    writeFeed('2026.03.0', [
+      { id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] },
+      { id: '2026.03.0', commit: 'c3', notes: [{ id: 'note-2', patch: 'other.diff' }] },
+    ]);
+    recordByHand({ 'note-1': { status: 'needs-review' }, 'note-2': 'adapted' });
+
+    apply();
+
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+  });
+
+  it('moves past completed releases even when a later note fails to apply', () => {
+    divergeHello();
+    writeFeed('2026.03.0', [
+      { id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'other.diff' }] },
+      { id: '2026.03.0', commit: 'c3', notes: [{ id: 'note-2', patch: 'hello.diff' }] },
+    ]);
+    recordByHand({ 'note-1': 'adapted' });
+
+    const result = apply();
+
+    expect(result.status).toBe('blocked');
+    expect(result.blocked?.id).toBe('note-2');
+    const log = readUpgradeLog(repo);
+    expect(log.template.baselineRelease).toBe('2026.02.0');
+    expect(log.template.lastReviewedCommit).toBe('c2');
+    expect(log.upgrades['note-2']).toBeUndefined();
+  });
+
+  it('moves past completed releases when a later note is recorded as blocked', () => {
+    writeFeed('2026.03.0', [
+      { id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'other.diff' }] },
+      { id: '2026.03.0', commit: 'c3', notes: [{ id: 'note-2', patch: 'hello.diff' }] },
+    ]);
+    recordByHand({ 'note-1': 'skipped', 'note-2': { status: 'blocked', notes: 'Waiting on a decision.' } });
+
+    const result = apply();
+
+    expect(result.status).toBe('blocked');
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.02.0');
+  });
+
+  it('moves past a release it completes itself, on the current branch', () => {
+    writeFeed('2026.03.0', [
+      { id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'other.diff' }] },
+      { id: '2026.03.0', commit: 'c3', notes: [{ id: 'note-2', patch: 'hello.diff' }] },
+    ]);
+    recordByHand({ 'note-1': 'adapted' });
+
+    const result = apply();
+
+    expect(result.status).toBe('applied');
+    expect(result.baselineRelease).toBe('2026.03.0');
+    expect(entry('note-2')).toBe('applied');
+    expect(headBranch()).toBe(WORK_BRANCH);
+  });
+});
