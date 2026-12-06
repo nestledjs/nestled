@@ -25,6 +25,7 @@ import { compareReleaseId, Manifest, PackageRelease, UpgradeNote } from './manif
 import {
   advanceBaseline,
   DEFAULT_CHANNEL,
+  logPathFor,
   Outcome,
   readSiteConfig,
   readUpgradeLog,
@@ -42,6 +43,7 @@ import {
   gitOutput,
   hasUncommittedChanges,
   isGitRepo,
+  NO_HOOKS,
   operationsInProgress,
   PrResult,
   pushAndCreatePR,
@@ -437,17 +439,41 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     throw new Error(`A git operation is in progress (${inProgress.join(', ')}); finish or abort it first.`);
   }
 
+  // A PR needs a named branch other than its base. Check before anything is applied or recorded: once
+  // outcomes and the baseline are written, a re-run with --branch finds nothing left to do.
+  const wantsPR = options.autoPR ?? config.autoPR;
+  const prBase = options.defaultBranch ?? config.defaultBranch ?? 'develop';
+  const startBranch = currentBranch(projectDir);
+  const detached = !startBranch || startBranch === 'HEAD';
+  if (wantsPR && !options.branch) {
+    if (detached) throw new Error('HEAD is detached; pass --branch to open a PR from an upgrade branch.');
+    if (startBranch === prBase) {
+      throw new Error(`Already on ${prBase}, the PR base; pass --branch to open a PR from an upgrade branch.`);
+    }
+  }
+
   // Work on the checked-out branch: the operator is usually on their own PR branch, and moving them
   // off it is not this command's call. Only an explicit `branch` option switches.
-  let branch: string | undefined;
+  let branch: string | undefined = detached ? undefined : startBranch;
   if (options.branch) {
     branch = typeof options.branch === 'string' ? options.branch : `nestled-update/${channel}-${pending.ceiling}`;
+    const startRef = detached ? gitOutput(projectDir, ['rev-parse', 'HEAD']) : startBranch;
+    const ledgerFile = logPathFor(projectDir);
+    const readLedger = () => (existsSync(ledgerFile) ? readFileSync(ledgerFile, 'utf8') : null);
+    const ledgerBefore = readLedger();
     // Switch branches without running hooks: on a dirty tree one could rewrite the user's work, and on
     // any tree it could create files before the run starts tracking what it changes.
     checkoutBranch(projectDir, branch, { hooks: false });
-  } else {
-    const current = currentBranch(projectDir);
-    branch = current && current !== 'HEAD' ? current : undefined;
+    // An existing branch can carry a different ledger. The pending work, and any outcome the run
+    // records, were read from the one we started with, so applying here could ignore or overwrite
+    // that branch's outcomes. Go back, untouched, and let the operator choose.
+    if (readLedger() !== ledgerBefore) {
+      git(projectDir, [...NO_HOOKS, 'checkout', startRef]);
+      throw new Error(
+        `${branch} has a different .nestled/upgrade-log.yaml from ${startRef}; check it out and run apply there, ` +
+          'or pass --branch with a new branch name.',
+      );
+    }
   }
   const startCommit = gitOutput(projectDir, ['rev-parse', 'HEAD']);
   const forked = new Set(options.forkedAreas ?? config.forkedAreas ?? []);
@@ -742,20 +768,14 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   writeUpgradeLog(projectDir, log);
 
   let pr: PrResult | undefined;
-  if ((options.autoPR ?? config.autoPR) && applied.length) {
-    const base = options.defaultBranch ?? config.defaultBranch ?? 'develop';
-    if (!branch) {
-      pr = { status: 'blocked', reason: 'HEAD is detached; pass --branch to open a PR from an upgrade branch.' };
-    } else if (branch === base) {
-      pr = { status: 'blocked', reason: `Already on ${base}; pass --branch to open a PR from an upgrade branch.` };
-    } else {
-      pr = pushAndCreatePR(projectDir, {
-        branch,
-        base,
-        title: `Nestled upgrades up to ${pending.ceiling}`,
-        body: prBody(applied.map((a) => a.entry), channel, pending.ceiling),
-      });
-    }
+  // `branch` is named and is not the base: checked before the run started.
+  if (wantsPR && applied.length && branch) {
+    pr = pushAndCreatePR(projectDir, {
+      branch,
+      base: prBase,
+      title: `Nestled upgrades up to ${pending.ceiling}`,
+      body: prBody(applied.map((a) => a.entry), channel, pending.ceiling),
+    });
   }
 
   return {
