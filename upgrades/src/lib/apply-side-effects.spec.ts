@@ -534,6 +534,39 @@ describe('rollback never resets over history the run did not make', () => {
     expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
   });
 
+  it("records nothing when a later note's step rewrites away an earlier note's commit", () => {
+    writeFeed('2026.02.0', [
+      {
+        id: '2026.02.0',
+        commit: 'c2',
+        notes: [
+          { id: 'note-1', patch: 'hello.diff' },
+          { id: 'note-2', patch: 'other.diff' },
+        ],
+      },
+    ]);
+    // On note-2's commit, a hook drops note-1's commit from under it, keeping note-2's.
+    writeFileSync(
+      join(repo, '.git', 'hooks', 'post-commit'),
+      [
+        '#!/bin/sh',
+        '[ -n "$IN_HOOK" ] && exit 0',
+        'git log -1 --format=%s | grep -q note-2 || exit 0',
+        'IN_HOOK=1 git rebase -q --onto HEAD~2 HEAD~1',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const result = apply();
+
+    expect(result.status).toBe('blocked');
+    expect(result.blocked?.notRolledBack).toMatch(/\(note-1\) is no longer in HEAD's history/);
+    expect(entry('note-1')).toBeUndefined();
+    expect(entry('note-2')).toBeUndefined();
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+  });
+
   it('stops verification at the command that switches branches', () => {
     colleagueBranch();
 

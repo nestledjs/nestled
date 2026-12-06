@@ -688,6 +688,8 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   };
 
   const applied: { note: UpgradeNote; entry: AppliedNote }[] = [];
+  /** HEAD after each applied note's commit, in order. */
+  const noteHeads: { id: string; sha: string }[] = [];
   let blocked: BlockedInfo | null = null;
   /**
    * Set to the releaseId of the first note carrying `review`. Baseline must not advance past
@@ -808,6 +810,8 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
       break;
     }
     applied.push({ note, entry });
+    // Where this note's commit left HEAD; finalization requires it to still be in HEAD's history.
+    noteHeads.push({ id: note.id, sha: gitOutput(root, ['rev-parse', 'HEAD']) });
 
     // A note with no mechanical component at all (pure `intent-only`) still reaches here with
     // nothing to commit beyond a no-op; committing is a no-op when nothing changed. Either way,
@@ -882,18 +886,23 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
       baselineRelease: log.template.baselineRelease,
     };
   }
-  // Verification passed but rewrote the history it was verifying (a reset, a rebase): the applied
-  // commits may be gone, so recording them as applied, or advancing the baseline, would be false.
-  // Leave the tree and the ledger for the operator. A descendant (a merge on top) is fine.
-  if (appliedHead && git(root, ['merge-base', '--is-ancestor', appliedHead, 'HEAD']).status !== 0) {
-    notRolledBack = `Nothing was rolled back or recorded: verification rewrote the branch, and ${appliedHead} (the applied upgrades) is no longer in HEAD's history. Review the branch by hand.`;
+  // Every applied note's commit, and where the notes left HEAD, must still be in HEAD's history. A step
+  // (a later note's install script, a hook, verification) may have reset or rebased one away, and
+  // recording it as applied, or advancing the baseline past it, would then be false. Leave the tree
+  // and the ledger for the operator. A descendant (a merge on top) is fine.
+  const lost = [...noteHeads, { id: 'the applied upgrades', sha: appliedHead }].filter(
+    ({ sha }) => sha && git(root, ['merge-base', '--is-ancestor', sha, 'HEAD']).status !== 0,
+  );
+  if (lost.length) {
+    const what = [...new Set(lost.map(({ id, sha }) => `${sha} (${id})`))].join(', ');
+    notRolledBack = `Nothing was rolled back or recorded: a step rewrote the branch, and ${what} ${lost.length === 1 ? 'is' : 'are'} no longer in HEAD's history. Review the branch by hand.`;
     return {
       status: 'blocked',
       channel,
       branch,
       applied: [],
       verification,
-      blocked: withRecovery({ id: commands.join('; '), reason: 'Verification rewrote the branch history.' }),
+      blocked: withRecovery({ id: lost[0].id, reason: 'A step rewrote the branch history.' }),
       baselineRelease: log.template.baselineRelease,
     };
   }
