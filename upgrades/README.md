@@ -87,7 +87,9 @@ usually your own PR branch. It's the step that moves `baselineRelease` and
 - **It never overwrites an outcome already in the ledger.** An outcome you
   recorded in `.nestled/upgrade-log.yaml`, terminal or not, stays exactly as you
   wrote it. `apply` records an outcome (`applied`, `superseded`, `needs-review`,
-  `not-applicable`) only for a note that has none yet. A note you've given a
+  `not-applicable`) only for a note that has none yet, checked against the
+  ledger as it is on disk when it writes, so outcomes a verification step merged
+  in are kept. A note you've given a
   non-terminal status (such as `in-progress` or `pending-release`) is still
   applied when it's pending, but `apply` never marks it terminal. Set its
   outcome yourself, or the baseline stays below its release.

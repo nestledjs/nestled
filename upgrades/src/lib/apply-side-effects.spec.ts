@@ -486,6 +486,17 @@ describe('rollback never resets over history the run did not make', () => {
     expect(git(repo, ['status', '--porcelain', '--', '.nestled']).trim()).toBe('');
   });
 
+  it('keeps outcomes a passing step merged into the ledger, and records its own beside them', () => {
+    colleagueBranch();
+
+    const result = apply({ verification: ['git merge -q --no-edit colleague'] });
+
+    expect(result.status).toBe('applied');
+    expect(entry('their-note')).toEqual({ status: 'in-progress', notes: 'Theirs.' });
+    expect(entry('note-1')).toBe('applied');
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.02.0');
+  });
+
   it('stops verification at the command that switches branches', () => {
     colleagueBranch();
 
