@@ -688,8 +688,19 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   };
 
   const applied: { note: UpgradeNote; entry: AppliedNote }[] = [];
-  /** HEAD after each applied note's commit, in order. */
+  /** Each applied note's commit, and HEAD after it, in order. */
   const noteHeads: { id: string; sha: string }[] = [];
+  const reflogEntries = () =>
+    git(root, ['reflog', 'show', '--format=%H%x09%gs', 'HEAD']).stdout.split('\n').filter(Boolean);
+  const reflogLength = () => reflogEntries().length;
+  /** The commit `git commit -m <message>` made among the reflog entries added since `before`. */
+  const commitMadeSince = (before: number, message: string): string | undefined => {
+    const entries = reflogEntries();
+    return entries
+      .slice(0, Math.max(0, entries.length - before))
+      .map((line) => line.split('\t'))
+      .find(([, subject]) => subject === `commit: ${message}`)?.[0];
+  };
   let blocked: BlockedInfo | null = null;
   /**
    * Set to the releaseId of the first note carrying `review`. Baseline must not advance past
@@ -794,6 +805,9 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     // Commit hooks run third-party code too (formatters, generators), so committing is guarded.
     // Only the note's own paths, even on a clean start: `add -A` would also sweep in an ignored file a
     // step merely un-ignored, which a later `reset --hard` would then delete.
+    // HEAD's reflog before the commit: a post-commit hook can move HEAD again before `commitPaths`
+    // returns, so the note's own commit is found in the entries the commit step added.
+    const reflogBefore = reflogLength();
     const commit = guarded(() => commitPaths(root, message, [...noteTouched]));
     if (movedAway()) {
       blocked = movedAwayBlock(note.id);
@@ -810,7 +824,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
       break;
     }
     applied.push({ note, entry });
-    // Where this note's commit left HEAD; finalization requires it to still be in HEAD's history.
+    // The note's commit (or HEAD, when it committed nothing); finalization requires both to still be
+    // in HEAD's history, so a hook that dropped the commit it was run for is caught.
+    const made = commitMadeSince(reflogBefore, message);
+    if (made) noteHeads.push({ id: note.id, sha: made });
     noteHeads.push({ id: note.id, sha: gitOutput(root, ['rev-parse', 'HEAD']) });
 
     // A note with no mechanical component at all (pure `intent-only`) still reaches here with
