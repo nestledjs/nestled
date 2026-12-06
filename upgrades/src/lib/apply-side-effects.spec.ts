@@ -691,6 +691,31 @@ describe('rollback never resets over history the run did not make', () => {
     expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.02.0');
   });
 
+  it('is not fooled by a pre-commit hook that touches HEAD before the note commit is dropped', () => {
+    writeFileSync(join(repo, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\ngit reset -q --soft HEAD\n', { mode: 0o755 });
+    writeFileSync(
+      join(repo, '.git', 'hooks', 'post-commit'),
+      ['#!/bin/sh', 'git log -1 --format=%s | grep -q "Apply Nestled" || exit 0', 'git reset -q --hard HEAD~1', ''].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const result = apply();
+
+    expect(result.status).toBe('blocked');
+    expect(result.blocked?.notRolledBack).toMatch(/\(note-1\).* no longer in HEAD's history/);
+    expect(entry('note-1')).toBeUndefined();
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+  });
+
+  it('still applies normally with a pre-commit hook that touches HEAD', () => {
+    writeFileSync(join(repo, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\ngit reset -q --soft HEAD\n', { mode: 0o755 });
+
+    const result = apply();
+
+    expect(result.status).toBe('applied');
+    expect(entry('note-1')).toBe('applied');
+  });
+
   it('stops verification at the command that switches branches', () => {
     colleagueBranch();
 
