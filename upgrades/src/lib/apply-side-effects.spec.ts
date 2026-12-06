@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { applyRun } from './apply';
+import { applyRun, ApplyRunResult } from './apply';
 import { initBaseline, LedgerEntry, readUpgradeLog, writeUpgradeLog } from './baseline';
 import { run } from './cli';
 
@@ -27,10 +27,7 @@ let feedDir: string;
 const manifestFile = () => join(feedDir, 'manifest.yaml');
 const headBranch = () => git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
 const headCommit = () => git(repo, ['rev-parse', 'HEAD']).trim();
-const branches = () =>
-  git(repo, ['branch', '--format=%(refname:short)'])
-    .split('\n')
-    .filter(Boolean);
+const branches = () => git(repo, ['branch', '--format=%(refname:short)']).split('\n').filter(Boolean);
 const entry = (id: string) => readUpgradeLog(repo).upgrades[id];
 
 /** Write `file` as `contents`, capture the diff into the feed as `patch`, then put the file back. */
@@ -76,6 +73,41 @@ function recordByHand(entries: Record<string, LedgerEntry>): void {
 function divergeHello(): void {
   writeFileSync(join(repo, 'hello.txt'), 'completely different\n', 'utf8');
   git(repo, ['commit', '-q', '-am', 'local product change']);
+}
+
+/** Install a git hook in the fixture repo: `body` runs under `/bin/sh`. */
+function hook(name: string, body: string): void {
+  writeFileSync(join(repo, '.git', 'hooks', name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+}
+
+/** A post-commit hook that drops the commit just made when its subject matches `subject`. */
+function dropCommitHook(subject: string): void {
+  hook('post-commit', `git log -1 --format=%s | grep -q "${subject}" || exit 0\ngit reset -q --hard HEAD~1`);
+}
+
+/** The run stopped because applied history went missing, and recorded nothing for note-1. */
+function expectLostAndUnrecorded(result: ApplyRunResult, missing: RegExp): void {
+  expect(result.status).toBe('blocked');
+  expect(result.blocked?.notRolledBack).toMatch(missing);
+  expect(entry('note-1')).toBeUndefined();
+  expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+}
+
+/** A committed project in `app/` with its own baseline, and a feed note patching `app/hello.txt`. */
+function subdirectoryApp(): string {
+  const app = join(repo, 'app');
+  mkdirSync(app);
+  writeFileSync(join(app, 'hello.txt'), 'hello\n', 'utf8');
+  initBaseline(app, { at: '2026.01.0', channel: 'stable' });
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'add app']);
+  writeFileSync(
+    join(feedDir, 'patches', 'app.diff'),
+    ['--- a/app/hello.txt', '+++ b/app/hello.txt', '@@ -1 +1 @@', '-hello', '+hello world', ''].join('\n'),
+    'utf8',
+  );
+  writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'app.diff' }] }]);
+  return app;
 }
 
 const apply = (extra: Parameters<typeof applyRun>[1] = {}) =>
@@ -240,18 +272,7 @@ describe('--branch never costs the operator their ledger', () => {
   });
 
   it('switches back from a branch that lacks the project directory', () => {
-    const app = join(repo, 'app');
-    mkdirSync(app);
-    writeFileSync(join(app, 'hello.txt'), 'hello\n', 'utf8');
-    initBaseline(app, { at: '2026.01.0', channel: 'stable' });
-    git(repo, ['add', '-A']);
-    git(repo, ['commit', '-q', '-m', 'add app']);
-    writeFileSync(
-      join(feedDir, 'patches', 'app.diff'),
-      ['--- a/app/hello.txt', '+++ b/app/hello.txt', '@@ -1 +1 @@', '-hello', '+hello world', ''].join('\n'),
-      'utf8',
-    );
-    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'app.diff' }] }]);
+    const app = subdirectoryApp();
     git(repo, ['branch', 'chore/no-app', 'develop']);
     const start = headCommit();
 
@@ -349,20 +370,11 @@ describe('another project in the same repository keeps its uncommitted ledger', 
   const OTHER_LEDGER = join('other', '.nestled', 'upgrade-log.yaml');
 
   function monorepo(): string {
-    const app = join(repo, 'app');
-    mkdirSync(app);
-    writeFileSync(join(app, 'hello.txt'), 'hello\n', 'utf8');
-    initBaseline(app, { at: '2026.01.0', channel: 'stable' });
+    const app = subdirectoryApp();
     mkdirSync(join(repo, 'other', '.nestled'), { recursive: true });
     writeFileSync(join(repo, OTHER_LEDGER), 'upgrades: {}\n', 'utf8');
     git(repo, ['add', '-A']);
-    git(repo, ['commit', '-q', '-m', 'two projects']);
-    writeFileSync(
-      join(feedDir, 'patches', 'app.diff'),
-      ['--- a/app/hello.txt', '+++ b/app/hello.txt', '@@ -1 +1 @@', '-hello', '+hello world', ''].join('\n'),
-      'utf8',
-    );
-    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'app.diff' }] }]);
+    git(repo, ['commit', '-q', '-m', 'second project']);
     // The other project's operator is mid-way through recording outcomes.
     writeFileSync(join(repo, OTHER_LEDGER), 'upgrades:\n  other-note: adapted\n', 'utf8');
     return app;
@@ -404,18 +416,7 @@ describe('another project in the same repository keeps its uncommitted ledger', 
 
 describe('a refused rollback keeps outcomes merged into a subdirectory project ledger', () => {
   it('does not put back the pre-run ledger over them on an --allow-dirty run', () => {
-    const app = join(repo, 'app');
-    mkdirSync(app);
-    writeFileSync(join(app, 'hello.txt'), 'hello\n', 'utf8');
-    initBaseline(app, { at: '2026.01.0', channel: 'stable' });
-    git(repo, ['add', '-A']);
-    git(repo, ['commit', '-q', '-m', 'add app']);
-    writeFileSync(
-      join(feedDir, 'patches', 'app.diff'),
-      ['--- a/app/hello.txt', '+++ b/app/hello.txt', '@@ -1 +1 @@', '-hello', '+hello world', ''].join('\n'),
-      'utf8',
-    );
-    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'app.diff' }] }]);
+    const app = subdirectoryApp();
     // A colleague's branch records an outcome in the app's ledger.
     git(repo, ['checkout', '-q', '-b', 'colleague']);
     const theirs = readUpgradeLog(app);
@@ -564,12 +565,7 @@ describe('rollback never resets over history the run did not make', () => {
   });
 
   it('records nothing when a passing step drops the applied commit', () => {
-    const result = apply({ verification: ['git reset -q --hard HEAD~1'] });
-
-    expect(result.status).toBe('blocked');
-    expect(result.blocked?.notRolledBack).toMatch(/no longer in HEAD's history/);
-    expect(entry('note-1')).toBeUndefined();
-    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+    expectLostAndUnrecorded(apply({ verification: ['git reset -q --hard HEAD~1'] }), /no longer in HEAD's history/);
   });
 
   it("records nothing when a later note's step rewrites away an earlier note's commit", () => {
@@ -584,16 +580,13 @@ describe('rollback never resets over history the run did not make', () => {
       },
     ]);
     // On note-2's commit, a hook drops note-1's commit from under it, keeping note-2's.
-    writeFileSync(
-      join(repo, '.git', 'hooks', 'post-commit'),
+    hook(
+      'post-commit',
       [
-        '#!/bin/sh',
         '[ -n "$IN_HOOK" ] && exit 0',
         'git log -1 --format=%s | grep -q note-2 || exit 0',
         'IN_HOOK=1 git rebase -q --onto HEAD~2 HEAD~1',
-        '',
       ].join('\n'),
-      { mode: 0o755 },
     );
 
     const result = apply();
@@ -607,41 +600,16 @@ describe('rollback never resets over history the run did not make', () => {
   });
 
   it('records nothing when a post-commit hook drops the commit it ran for', () => {
-    writeFileSync(
-      join(repo, '.git', 'hooks', 'post-commit'),
-      [
-        '#!/bin/sh',
-        'git log -1 --format=%s | grep -q "Apply Nestled upgrade" || exit 0',
-        'git reset -q --hard HEAD~1',
-        '',
-      ].join('\n'),
-      { mode: 0o755 },
-    );
+    dropCommitHook('Apply Nestled upgrade');
 
-    const result = apply();
-
-    expect(result.status).toBe('blocked');
-    expect(result.blocked?.notRolledBack).toMatch(/\(note-1\) is no longer in HEAD's history/);
-    expect(entry('note-1')).toBeUndefined();
-    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+    expectLostAndUnrecorded(apply(), /\(note-1\) is no longer in HEAD's history/);
   });
 
   it('finds the commit a commit-msg hook renamed, and records nothing when a hook then drops it', () => {
-    writeFileSync(join(repo, '.git', 'hooks', 'commit-msg'), '#!/bin/sh\necho "chore: renamed" > "$1"\n', {
-      mode: 0o755,
-    });
-    writeFileSync(
-      join(repo, '.git', 'hooks', 'post-commit'),
-      ['#!/bin/sh', 'git log -1 --format=%s | grep -q renamed || exit 0', 'git reset -q --hard HEAD~1', ''].join('\n'),
-      { mode: 0o755 },
-    );
+    hook('commit-msg', 'echo "chore: renamed" > "$1"');
+    dropCommitHook('renamed');
 
-    const result = apply();
-
-    expect(result.status).toBe('blocked');
-    expect(result.blocked?.notRolledBack).toMatch(/\(note-1\).* no longer in HEAD's history/);
-    expect(entry('note-1')).toBeUndefined();
-    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+    expectLostAndUnrecorded(apply(), /\(note-1\).* no longer in HEAD's history/);
   });
 
   describe('with an inherited GIT_REFLOG_ACTION', () => {
@@ -662,19 +630,9 @@ describe('rollback never resets over history the run did not make', () => {
     });
 
     it('still records nothing when a post-commit hook drops it', () => {
-      writeFileSync(
-        join(repo, '.git', 'hooks', 'post-commit'),
-        ['#!/bin/sh', 'git log -1 --format=%s | grep -q "Apply Nestled" || exit 0', 'git reset -q --hard HEAD~1', ''].join(
-          '\n',
-        ),
-        { mode: 0o755 },
-      );
+      dropCommitHook('Apply Nestled');
 
-      const result = apply();
-
-      expect(result.status).toBe('blocked');
-      expect(result.blocked?.notRolledBack).toMatch(/\(note-1\).* no longer in HEAD's history/);
-      expect(entry('note-1')).toBeUndefined();
+      expectLostAndUnrecorded(apply(), /\(note-1\).* no longer in HEAD's history/);
     });
   });
 
@@ -692,23 +650,14 @@ describe('rollback never resets over history the run did not make', () => {
   });
 
   it('is not fooled by a pre-commit hook that touches HEAD before the note commit is dropped', () => {
-    writeFileSync(join(repo, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\ngit reset -q --soft HEAD\n', { mode: 0o755 });
-    writeFileSync(
-      join(repo, '.git', 'hooks', 'post-commit'),
-      ['#!/bin/sh', 'git log -1 --format=%s | grep -q "Apply Nestled" || exit 0', 'git reset -q --hard HEAD~1', ''].join('\n'),
-      { mode: 0o755 },
-    );
+    hook('pre-commit', 'git reset -q --soft HEAD');
+    dropCommitHook('Apply Nestled');
 
-    const result = apply();
-
-    expect(result.status).toBe('blocked');
-    expect(result.blocked?.notRolledBack).toMatch(/\(note-1\).* no longer in HEAD's history/);
-    expect(entry('note-1')).toBeUndefined();
-    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+    expectLostAndUnrecorded(apply(), /\(note-1\).* no longer in HEAD's history/);
   });
 
   it('still applies normally with a pre-commit hook that touches HEAD', () => {
-    writeFileSync(join(repo, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\ngit reset -q --soft HEAD\n', { mode: 0o755 });
+    hook('pre-commit', 'git reset -q --soft HEAD');
 
     const result = apply();
 
@@ -737,7 +686,7 @@ describe('rollback never resets over history the run did not make', () => {
 });
 
 describe('an accepted rollback undoes the outcomes the run decided on', () => {
-  it("does not record a package note as not-applicable once the note that removed its dependency is rolled back", () => {
+  it('does not record a package note as not-applicable once the note that removed its dependency is rolled back', () => {
     const pkg = { name: 'consumer', dependencies: { 'example-lib': '^1.0.0' } };
     writeFileSync(join(repo, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
     writeFileSync(join(repo, 'package-lock.json'), '{}\n', 'utf8');
@@ -769,11 +718,9 @@ describe('an accepted rollback undoes the outcomes the run decided on', () => {
       'utf8',
     );
     const binDir = mkdtempSync(join(tmpdir(), 'nestled-bin-'));
-    writeFileSync(
-      join(binDir, 'npm'),
-      '#!/bin/sh\nif [ "$1" = "view" ]; then echo \'"2.0.0"\'; exit 0; fi\nexit 0\n',
-      { mode: 0o755 },
-    );
+    writeFileSync(join(binDir, 'npm'), '#!/bin/sh\nif [ "$1" = "view" ]; then echo \'"2.0.0"\'; exit 0; fi\nexit 0\n', {
+      mode: 0o755,
+    });
     const savedPath = process.env.PATH;
     process.env.PATH = `${binDir}:${savedPath}`;
     try {
@@ -801,9 +748,15 @@ describe('an unborn repository', () => {
       initBaseline(fresh, { at: '2026.01.0', channel: 'stable' });
       writeFileSync(
         join(feedDir, 'patches', 'new.diff'),
-        ['diff --git a/new.txt b/new.txt', 'new file mode 100644', '--- /dev/null', '+++ b/new.txt', '@@ -0,0 +1 @@', '+new', ''].join(
-          '\n',
-        ),
+        [
+          'diff --git a/new.txt b/new.txt',
+          'new file mode 100644',
+          '--- /dev/null',
+          '+++ b/new.txt',
+          '@@ -0,0 +1 @@',
+          '+new',
+          '',
+        ].join('\n'),
         'utf8',
       );
       writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'new.diff' }] }]);
@@ -939,10 +892,9 @@ describe('baseline advancement', () => {
 
   it('accepts every terminal outcome', () => {
     const outcomes = ['applied', 'adapted', 'skipped', 'superseded', 'not-applicable'] as const;
-    writeFeed(
-      '2026.02.0',
-      [{ id: '2026.02.0', commit: 'c2', notes: outcomes.map((o) => ({ id: `note-${o}`, patch: 'hello.diff' })) }],
-    );
+    writeFeed('2026.02.0', [
+      { id: '2026.02.0', commit: 'c2', notes: outcomes.map((o) => ({ id: `note-${o}`, patch: 'hello.diff' })) },
+    ]);
     recordByHand(Object.fromEntries(outcomes.map((o) => [`note-${o}`, o])));
 
     expect(apply().baselineRelease).toBe('2026.02.0');
