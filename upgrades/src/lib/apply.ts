@@ -597,7 +597,12 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     const dirtyBefore = dirtyPaths(root);
     const ignoredBefore = ignoredPaths(root);
     const headBefore = gitOutput(root, ['rev-parse', 'HEAD']);
-    const userFiles = snapshotFiles(root, dirtyAtStart);
+    // Not the bookkeeping: a step may bring outcomes into it (a merge), and the rollback snapshot
+    // already protects it whenever a rollback is allowed.
+    const userFiles = snapshotFiles(
+      root,
+      [...dirtyAtStart].filter((path) => !isBookkeeping(path)),
+    );
     // Committer times have one-second resolution.
     const stepStart = Math.floor(Date.now() / 1000) - 1;
     const result = step();
@@ -693,13 +698,25 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   const reflogEntries = () =>
     git(root, ['reflog', 'show', '--format=%H%x09%gs', 'HEAD']).stdout.split('\n').filter(Boolean);
   const reflogLength = () => reflogEntries().length;
-  /** The commit `git commit -m <message>` made among the reflog entries added since `before`. */
-  const commitMadeSince = (before: number, message: string): string | undefined => {
+  /**
+   * The commit the commit step made: the oldest `commit` entry among the reflog entries it added,
+   * whatever subject a `commit-msg` hook gave it (later hooks may commit, reset or amend on top).
+   */
+  const commitMadeSince = (before: number): string | undefined => {
     const entries = reflogEntries();
     return entries
       .slice(0, Math.max(0, entries.length - before))
       .map((line) => line.split('\t'))
-      .find(([, subject]) => subject === `commit: ${message}`)?.[0];
+      .reverse()
+      .find(([, subject]) => /^commit\b/.test(subject ?? ''))?.[0];
+  };
+  /** Whether any of `paths` has changes for a commit to take (so the commit step must make one). */
+  const hasChangesIn = (paths: string[]) => {
+    for (let i = 0; i < paths.length; i += 500) {
+      const chunk = paths.slice(i, i + 500);
+      if (git(root, ['--literal-pathspecs', 'status', '--porcelain', '--', ...chunk]).stdout.trim()) return true;
+    }
+    return false;
   };
   let blocked: BlockedInfo | null = null;
   /**
@@ -808,6 +825,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     // HEAD's reflog before the commit: a post-commit hook can move HEAD again before `commitPaths`
     // returns, so the note's own commit is found in the entries the commit step added.
     const reflogBefore = reflogLength();
+    const expectCommit = hasChangesIn([...noteTouched]);
     const commit = guarded(() => commitPaths(root, message, [...noteTouched]));
     if (movedAway()) {
       blocked = movedAwayBlock(note.id);
@@ -826,8 +844,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     applied.push({ note, entry });
     // The note's commit (or HEAD, when it committed nothing); finalization requires both to still be
     // in HEAD's history, so a hook that dropped the commit it was run for is caught.
-    const made = commitMadeSince(reflogBefore, message);
-    if (made) noteHeads.push({ id: note.id, sha: made });
+    const made = commitMadeSince(reflogBefore);
+    // Something was there to commit, yet no commit can be found (no reflog entry): its survival can't
+    // be checked, so finalization refuses.
+    if (made || expectCommit) noteHeads.push({ id: note.id, sha: made ?? '' });
     noteHeads.push({ id: note.id, sha: gitOutput(root, ['rev-parse', 'HEAD']) });
 
     // A note with no mechanical component at all (pure `intent-only`) still reaches here with
@@ -907,11 +927,13 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   // (a later note's install script, a hook, verification) may have reset or rebased one away, and
   // recording it as applied, or advancing the baseline past it, would then be false. Leave the tree
   // and the ledger for the operator. A descendant (a merge on top) is fine.
-  const lost = [...noteHeads, { id: 'the applied upgrades', sha: appliedHead }].filter(
-    ({ sha }) => sha && git(root, ['merge-base', '--is-ancestor', sha, 'HEAD']).status !== 0,
+  const lost = [...noteHeads, ...(appliedHead ? [{ id: 'the applied upgrades', sha: appliedHead }] : [])].filter(
+    ({ sha }) => !sha || git(root, ['merge-base', '--is-ancestor', sha, 'HEAD']).status !== 0,
   );
   if (lost.length) {
-    const what = [...new Set(lost.map(({ id, sha }) => `${sha} (${id})`))].join(', ');
+    const what = [
+      ...new Set(lost.map(({ id, sha }) => (sha ? `${sha} (${id})` : `the commit for ${id}, which can't be identified,`))),
+    ].join(', ');
     notRolledBack = `Nothing was rolled back or recorded: a step rewrote the branch, and ${what} ${lost.length === 1 ? 'is' : 'are'} no longer in HEAD's history. Review the branch by hand.`;
     return {
       status: 'blocked',
