@@ -213,9 +213,24 @@ describe('apply refuses up front what it could not finish cleanly', () => {
     git(repo, ['checkout', '-q', 'develop']);
     const start = headCommit();
 
-    expect(() => apply({ autoPR: true })).toThrow(/Already on develop/);
+    expect(() => apply({ autoPR: true })).toThrow(/develop is the PR base/);
 
     expect(headCommit()).toBe(start);
+    expect(entry('note-1')).toBeUndefined();
+  });
+});
+
+describe('a PR is never opened from its own base branch', () => {
+  it('refuses --branch naming the PR base before switching, applying or recording anything', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    const start = headCommit();
+    const developAt = git(repo, ['rev-parse', 'develop']).trim();
+
+    expect(() => apply({ autoPR: true, branch: 'develop' })).toThrow(/develop is the PR base/);
+
+    expect(headBranch()).toBe(WORK_BRANCH);
+    expect(headCommit()).toBe(start);
+    expect(git(repo, ['rev-parse', 'develop']).trim()).toBe(developAt);
     expect(entry('note-1')).toBeUndefined();
   });
 });
