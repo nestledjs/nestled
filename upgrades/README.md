@@ -61,7 +61,11 @@ usually your own PR branch. It's the step that moves `baselineRelease` and
 - **It works on the checked-out branch.** It never switches, creates or checks
   out a branch unless you pass `--branch` (`nestled-update/<channel>-<ceiling>`)
   or `--branch <name>`. Notes it applies are committed on the current branch, and
-  a failed run rolls back only the commits it made itself.
+  a failed run rolls back only the commits it made itself. If `--branch` names
+  an existing branch whose ledger differs from the current one, `apply` switches
+  back and stops before doing anything. `--pr` without `--branch` opens the PR
+  from the current branch, and it's refused up front on a detached HEAD or on
+  the PR base branch itself.
 - **It never overwrites an outcome already in the ledger.** An outcome you
   recorded in `.nestled/upgrade-log.yaml`, terminal or not, stays exactly as you
   wrote it. `apply` records an outcome (`applied`, `superseded`, `needs-review`,
