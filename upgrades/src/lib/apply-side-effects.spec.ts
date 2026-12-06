@@ -525,6 +525,15 @@ describe('rollback never resets over history the run did not make', () => {
     expect(after.upgrades['note-1']).toBe('applied');
   });
 
+  it('records nothing when a passing step drops the applied commit', () => {
+    const result = apply({ verification: ['git reset -q --hard HEAD~1'] });
+
+    expect(result.status).toBe('blocked');
+    expect(result.blocked?.notRolledBack).toMatch(/no longer in HEAD's history/);
+    expect(entry('note-1')).toBeUndefined();
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.01.0');
+  });
+
   it('stops verification at the command that switches branches', () => {
     colleagueBranch();
 
