@@ -237,11 +237,39 @@ Options:
   --allow-dirty      Allow apply when the working tree has uncommitted changes
 `;
 
+const COMMON_FLAGS = ['project', 'manifest', 'remote', 'ref', 'help', 'h'];
+const COMMAND_FLAGS: Record<string, string[]> = {
+  init: [...COMMON_FLAGS, 'at', 'channel', 'repo'],
+  check: COMMON_FLAGS,
+  status: COMMON_FLAGS,
+  apply: [...COMMON_FLAGS, 'verify', 'branch', 'pr', 'base', 'allow-dirty'],
+};
+
+/**
+ * An option the command does not know is refused before anything runs. Silently ignoring it
+ * turned `apply --dry-run` (there is no such option) into a real apply.
+ */
+function unknownFlags(command: string, flags: ParsedArgs['flags']): string[] {
+  const known = COMMAND_FLAGS[command];
+  if (!known) return [];
+  return Object.keys(flags).filter((key) => !known.includes(key));
+}
+
 export function run(argv: string[]): number {
   const { command, flags } = parseArgs(argv);
   if (flags.help || flags.h) {
     console.log(HELP);
     return 0;
+  }
+  const unknown = unknownFlags(command, flags);
+  if (unknown.length > 0) {
+    const list = unknown.map((key) => `--${key}`).join(', ');
+    const hint = unknown.includes('dry-run')
+      ? ' There is no --dry-run: use `check` to see what apply would do without changing anything.'
+      : '';
+    console.error(`Unknown option for ${command}: ${list}. Nothing was changed.${hint}\n`);
+    console.log(HELP);
+    return 1;
   }
   try {
     switch (command) {
