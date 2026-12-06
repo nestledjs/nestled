@@ -844,6 +844,8 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   const noteVerification = [...new Set(applied.flatMap(({ note }) => note.verification ?? []))];
   const commands =
     options.verification ?? (noteVerification.length ? noteVerification : config.verification ?? inferVerification(projectDir));
+  // Where the applied notes left HEAD: finalization requires verification to have kept that history.
+  const appliedHead = gitOutput(root, ['rev-parse', 'HEAD']);
   const guardedVerification = applied.length ? guarded(() => runVerification(projectDir, commands, movedAway)) : null;
   const verification = guardedVerification?.result ?? [];
   const failed = verification.find((item) => item.status !== 0);
@@ -877,6 +879,21 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
       applied: [],
       verification,
       blocked: withRecovery(movedAwayBlock(commands.join('; '))),
+      baselineRelease: log.template.baselineRelease,
+    };
+  }
+  // Verification passed but rewrote the history it was verifying (a reset, a rebase): the applied
+  // commits may be gone, so recording them as applied, or advancing the baseline, would be false.
+  // Leave the tree and the ledger for the operator. A descendant (a merge on top) is fine.
+  if (appliedHead && git(root, ['merge-base', '--is-ancestor', appliedHead, 'HEAD']).status !== 0) {
+    notRolledBack = `Nothing was rolled back or recorded: verification rewrote the branch, and ${appliedHead} (the applied upgrades) is no longer in HEAD's history. Review the branch by hand.`;
+    return {
+      status: 'blocked',
+      channel,
+      branch,
+      applied: [],
+      verification,
+      blocked: withRecovery({ id: commands.join('; '), reason: 'Verification rewrote the branch history.' }),
       baselineRelease: log.template.baselineRelease,
     };
   }
