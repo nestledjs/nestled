@@ -497,6 +497,34 @@ describe('rollback never resets over history the run did not make', () => {
     expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.02.0');
   });
 
+  it('keeps a newer baseline a passing step merged in', () => {
+    git(repo, ['checkout', '-q', '-b', 'ahead']);
+    const log = readUpgradeLog(repo);
+    log.template.baselineRelease = '2026.04.0';
+    log.template.lastReviewedCommit = 'c4';
+    writeUpgradeLog(repo, log);
+    git(repo, ['commit', '-q', '-am', 'further along']);
+    git(repo, ['checkout', '-q', WORK_BRANCH]);
+
+    apply({ verification: ['git merge -q --no-edit ahead'] });
+
+    expect(readUpgradeLog(repo).template.baselineRelease).toBe('2026.04.0');
+    expect(readUpgradeLog(repo).template.lastReviewedCommit).toBe('c4');
+  });
+
+  it('keeps the ledger as it was read when a passing step deletes it', () => {
+    const before = readUpgradeLog(repo).template;
+
+    const result = apply({ verification: ['rm .nestled/upgrade-log.yaml'] });
+
+    expect(result.status).toBe('applied');
+    const after = readUpgradeLog(repo);
+    expect(after.template.channel).toBe(before.channel);
+    expect(after.template.originCommit).toBe(before.originCommit);
+    expect(after.template.baselineRelease).toBe('2026.02.0');
+    expect(after.upgrades['note-1']).toBe('applied');
+  });
+
   it('stops verification at the command that switches branches', () => {
     colleagueBranch();
 
