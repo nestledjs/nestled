@@ -464,6 +464,37 @@ describe('rollback never resets over history the run did not make', () => {
     expect(git(repo, ['rev-list', 'HEAD']).split('\n')).toContain(theirs);
   });
 
+  it("never writes the run branch's uncommitted files onto the branch a step switched to", () => {
+    colleagueBranch();
+    writeFileSync(join(repo, 'other.txt'), 'user edit\n', 'utf8');
+
+    const result = apply({ allowDirty: true, verification: ['git stash -q; git checkout -q colleague; false'] });
+
+    expect(result.status).toBe('verification-failed');
+    expect(headBranch()).toBe('colleague');
+    expect(readFileSync(join(repo, 'other.txt'), 'utf8')).toBe('their work\n');
+    expect(git(repo, ['status', '--porcelain']).trim()).toBe('');
+  });
+
+  it('keeps outcomes a step merged into the ledger when the rollback is refused', () => {
+    colleagueBranch();
+
+    const result = apply({ verification: ['git merge -q --no-edit colleague; false'] });
+
+    expect(result.blocked?.notRolledBack).toBeDefined();
+    expect(entry('their-note')).toEqual({ status: 'in-progress', notes: 'Theirs.' });
+    expect(git(repo, ['status', '--porcelain', '--', '.nestled']).trim()).toBe('');
+  });
+
+  it('stops verification at the command that switches branches', () => {
+    colleagueBranch();
+
+    const result = apply({ verification: ['git checkout -q colleague', 'echo changed > other.txt', 'false'] });
+
+    expect(result.verification?.map((v) => v.command)).toEqual(['git checkout -q colleague']);
+    expect(readFileSync(join(repo, 'other.txt'), 'utf8')).toBe('their work\n');
+  });
+
   it('still rolls back commits a step made on the run branch', () => {
     const start = headCommit();
 
