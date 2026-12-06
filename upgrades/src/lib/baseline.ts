@@ -88,6 +88,18 @@ export function setOutcome(log: UpgradeLog, id: string, outcome: Outcome): void 
   }
 }
 
+/**
+ * Record an outcome only where the ledger has none yet for `id`: an outcome already there, terminal or
+ * not, is the operator's decision and is never replaced. A record entry without a `status` gains one
+ * and keeps its other fields. Returns whether anything was written.
+ */
+export function recordOutcomeIfUnset(log: UpgradeLog, id: string, outcome: Outcome): boolean {
+  log.upgrades ??= {};
+  if (outcomeOf(log.upgrades[id]) != null) return false;
+  setOutcome(log, id, outcome);
+  return true;
+}
+
 export const DEFAULT_CHANNEL = 'stable';
 
 /** Version stamp committed into the template, carried by every clone. */
