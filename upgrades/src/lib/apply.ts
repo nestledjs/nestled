@@ -465,12 +465,20 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     const ledgerBefore = readLedger();
     // Switch branches without running hooks: on a dirty tree one could rewrite the user's work, and on
     // any tree it could create files before the run starts tracking what it changes.
-    checkoutBranch(projectDir, branch, { hooks: false });
+    // Nor overwriting ignored files: an untracked, ignored ledger here is the operator's only copy.
+    checkoutBranch(projectDir, branch, { hooks: false, overwriteIgnore: false });
     // An existing branch can carry a different ledger. The pending work, and any outcome the run
     // records, were read from the one we started with, so applying here could ignore or overwrite
-    // that branch's outcomes. Go back, untouched, and let the operator choose.
+    // that branch's outcomes. Go back, untouched, and let the operator choose. From the repository
+    // root: the destination may not have the project's directory at all.
     if (readLedger() !== ledgerBefore) {
-      git(projectDir, [...NO_HOOKS, 'checkout', startRef]);
+      const back = git(root, [...NO_HOOKS, 'checkout', '--no-overwrite-ignore', startRef]);
+      if (back.status !== 0) {
+        throw new Error(
+          `${branch} has a different .nestled/upgrade-log.yaml, and switching back to ${startRef} failed: ` +
+            `${back.stderr || back.stdout}. You are on ${branch}; nothing was applied.`,
+        );
+      }
       throw new Error(
         `${branch} has a different .nestled/upgrade-log.yaml from ${startRef}; check it out and run apply there, ` +
           'or pass --branch with a new branch name.',

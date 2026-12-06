@@ -84,9 +84,18 @@ export function quitOperations(cwd: string): void {
  */
 export const NO_HOOKS = ['-c', 'core.hooksPath=/dev/null'];
 
-export function checkoutBranch(cwd: string, branch: string, options: { hooks?: boolean } = {}): void {
+/**
+ * Check out `branch`, creating it at HEAD if it doesn't exist. `hooks: false` runs no git hooks;
+ * `overwriteIgnore: false` makes git refuse rather than overwrite ignored files the switch would replace.
+ */
+export function checkoutBranch(
+  cwd: string,
+  branch: string,
+  options: { hooks?: boolean; overwriteIgnore?: boolean } = {},
+): void {
   const existing = git(cwd, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
   const args = existing.status === 0 ? ['checkout', branch] : ['checkout', '-b', branch];
+  if (options.overwriteIgnore === false) args.splice(1, 0, '--no-overwrite-ignore');
   const result = git(cwd, options.hooks === false ? [...NO_HOOKS, ...args] : args);
   if (result.status !== 0) {
     throw new Error(`Unable to checkout ${branch}: ${result.stderr || result.stdout}`);
