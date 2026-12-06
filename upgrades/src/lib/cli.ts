@@ -166,7 +166,7 @@ function reportApply(result: ApplyRunResult): number {
         console.error(`Held at ${result.blocked?.id}: ${result.blocked?.reason}`);
       }
       if (result.blocked?.output) console.error(result.blocked.output);
-      console.error("Nothing was applied; this run's commits were rolled back.");
+      if (!result.blocked?.notRolledBack) console.error("Nothing was applied; this run's commits were rolled back.");
       if (result.blocked?.needsAdaptation) {
         console.error(
           'The note was left pending in .nestled/upgrade-log.yaml. Adapt it by intent, record its outcome ' +
@@ -178,7 +178,9 @@ function reportApply(result: ApplyRunResult): number {
     case 'verification-failed':
       console.error(`Verification failed: ${result.blocked?.reason}`);
       console.error(
-        "This run's commits were rolled back and its notes left pending in .nestled/upgrade-log.yaml. Fix and re-run.",
+        result.blocked?.notRolledBack
+          ? "This run's changes were NOT rolled back (see above); its notes were left pending."
+          : "This run's commits were rolled back and its notes left pending in .nestled/upgrade-log.yaml. Fix and re-run.",
       );
       return 1;
     default:
@@ -227,7 +229,10 @@ Options:
   --branch [name]    Apply on a dedicated branch, created if missing and checked out (default
                      name: nestled-update/<channel>-<ceiling>). Without it, apply stays on the
                      checked-out branch.
-  --pr               Push the branch and open a PR after a successful apply
+  --pr               Push the branch and open a PR after a successful apply. Refused up front on
+                     a long-lived branch (the base, main, master, develop, staging, origin's
+                     default) unless --branch is given; apply also refuses a detached HEAD
+                     without --branch.
   --base <branch>    Base branch for the PR (default: develop)
   --allow-dirty      Allow apply when the working tree has uncommitted changes
 `;

@@ -213,7 +213,7 @@ describe('apply refuses up front what it could not finish cleanly', () => {
     git(repo, ['checkout', '-q', 'develop']);
     const start = headCommit();
 
-    expect(() => apply({ autoPR: true })).toThrow(/develop is the PR base/);
+    expect(() => apply({ autoPR: true })).toThrow(/develop is a long-lived branch.*--branch/);
 
     expect(headCommit()).toBe(start);
     expect(entry('note-1')).toBeUndefined();
@@ -272,12 +272,163 @@ describe('a PR is never opened from its own base branch', () => {
     const start = headCommit();
     const developAt = git(repo, ['rev-parse', 'develop']).trim();
 
-    expect(() => apply({ autoPR: true, branch: 'develop' })).toThrow(/develop is the PR base/);
+    expect(() => apply({ autoPR: true, branch: 'develop' })).toThrow(/develop is a long-lived branch.*--branch/);
 
     expect(headBranch()).toBe(WORK_BRANCH);
     expect(headCommit()).toBe(start);
     expect(git(repo, ['rev-parse', 'develop']).trim()).toBe(developAt);
     expect(entry('note-1')).toBeUndefined();
+  });
+});
+
+describe('apply never commits where it should not', () => {
+  const oneNote = () =>
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+
+  it.each(['main', 'master', 'staging', 'develop'])('refuses a PR on long-lived %s without --branch', (name) => {
+    oneNote();
+    if (name !== 'develop') git(repo, ['checkout', '-q', '-b', name]);
+    else git(repo, ['checkout', '-q', 'develop']);
+    const start = headCommit();
+
+    expect(() => apply({ autoPR: true, defaultBranch: 'release' })).toThrow(
+      new RegExp(`${name} is a long-lived branch; to open a PR, pass --branch`),
+    );
+
+    expect(headBranch()).toBe(name);
+    expect(headCommit()).toBe(start);
+    expect(entry('note-1')).toBeUndefined();
+  });
+
+  it("refuses a PR on origin's default branch without --branch", () => {
+    oneNote();
+    git(repo, ['update-ref', 'refs/remotes/origin/trunk', 'HEAD']);
+    git(repo, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk']);
+    git(repo, ['checkout', '-q', '-b', 'trunk']);
+
+    expect(() => apply({ autoPR: true })).toThrow(/trunk is a long-lived branch; to open a PR, pass --branch/);
+    expect(entry('note-1')).toBeUndefined();
+  });
+
+  it('runs a PR from a working branch', () => {
+    oneNote();
+
+    const result = apply({ autoPR: true });
+
+    expect(result.status).toBe('applied');
+    expect(entry('note-1')).toBe('applied');
+    // No remote in the fixture: the push is what fails, after the run, not a refusal before it.
+    expect(result.pr?.status).toBe('blocked');
+    expect(result.pr?.reason).toContain('Push failed');
+  });
+
+  it('refuses a detached HEAD without --pr, before applying or recording anything', () => {
+    oneNote();
+    git(repo, ['checkout', '-q', '--detach']);
+    const start = headCommit();
+
+    expect(() => apply()).toThrow(/HEAD is detached; check out the branch to apply on, or pass --branch/);
+
+    expect(headCommit()).toBe(start);
+    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello\n');
+    expect(entry('note-1')).toBeUndefined();
+  });
+
+  it('applies from a detached HEAD onto an upgrade branch with --branch', () => {
+    oneNote();
+    git(repo, ['checkout', '-q', '--detach']);
+
+    const result = apply({ branch: true });
+
+    expect(result.status).toBe('applied');
+    expect(headBranch()).toBe('nestled-update/stable-2026.02.0');
+  });
+});
+
+describe('another project in the same repository keeps its uncommitted ledger', () => {
+  const OTHER_LEDGER = join('other', '.nestled', 'upgrade-log.yaml');
+
+  function monorepo(): string {
+    const app = join(repo, 'app');
+    mkdirSync(app);
+    writeFileSync(join(app, 'hello.txt'), 'hello\n', 'utf8');
+    initBaseline(app, { at: '2026.01.0', channel: 'stable' });
+    mkdirSync(join(repo, 'other', '.nestled'), { recursive: true });
+    writeFileSync(join(repo, OTHER_LEDGER), 'upgrades: {}\n', 'utf8');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'two projects']);
+    writeFileSync(
+      join(feedDir, 'patches', 'app.diff'),
+      ['--- a/app/hello.txt', '+++ b/app/hello.txt', '@@ -1 +1 @@', '-hello', '+hello world', ''].join('\n'),
+      'utf8',
+    );
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'app.diff' }] }]);
+    // The other project's operator is mid-way through recording outcomes.
+    writeFileSync(join(repo, OTHER_LEDGER), 'upgrades:\n  other-note: adapted\n', 'utf8');
+    return app;
+  }
+
+  it('counts it as uncommitted work, so a clean-tree run does not start', () => {
+    const app = monorepo();
+
+    expect(() => applyRun(app, { manifestFile: manifestFile(), verification: ['false'] })).toThrow(
+      /uncommitted changes/,
+    );
+
+    expect(readFileSync(join(repo, OTHER_LEDGER), 'utf8')).toBe('upgrades:\n  other-note: adapted\n');
+  });
+
+  it('keeps it through the rollback of an --allow-dirty run', () => {
+    const app = monorepo();
+
+    const result = applyRun(app, { manifestFile: manifestFile(), verification: ['false'], allowDirty: true });
+
+    expect(result.status).toBe('verification-failed');
+    expect(readFileSync(join(repo, OTHER_LEDGER), 'utf8')).toBe('upgrades:\n  other-note: adapted\n');
+    expect(readFileSync(join(app, 'hello.txt'), 'utf8')).toBe('hello\n');
+  });
+
+  it("still ignores the project's own uncommitted ledger", () => {
+    const app = monorepo();
+    git(repo, ['checkout', '-q', '--', OTHER_LEDGER]);
+    const log = readUpgradeLog(app);
+    log.upgrades['unrelated-note'] = 'skipped';
+    writeUpgradeLog(app, log);
+
+    const result = applyRun(app, { manifestFile: manifestFile(), verification: [] });
+
+    expect(result.status).toBe('applied');
+    expect(readUpgradeLog(app).upgrades['unrelated-note']).toBe('skipped');
+  });
+});
+
+describe('rollback never resets over history the run did not make', () => {
+  it('leaves everything alone when a step switches to another branch', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    git(repo, ['checkout', '-q', '-b', 'colleague']);
+    writeFileSync(join(repo, 'other.txt'), 'their work\n', 'utf8');
+    git(repo, ['commit', '-q', '-am', 'their work']);
+    const theirs = headCommit();
+    git(repo, ['checkout', '-q', WORK_BRANCH]);
+
+    const result = apply({ verification: ['git checkout -q colleague; false'] });
+
+    expect(result.status).toBe('verification-failed');
+    expect(result.blocked?.notRolledBack).toMatch(/HEAD moved from refs\/heads\/.* to refs\/heads\/colleague/);
+    expect(git(repo, ['rev-parse', 'colleague']).trim()).toBe(theirs);
+    expect(readFileSync(join(repo, 'other.txt'), 'utf8')).toBe('their work\n');
+    expect(entry('note-1')).toBeUndefined();
+  });
+
+  it('still rolls back commits a step made on the run branch', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', commit: 'c2', notes: [{ id: 'note-1', patch: 'hello.diff' }] }]);
+    const start = headCommit();
+
+    const result = apply({ verification: ['git commit -q --allow-empty -m step; false'] });
+
+    expect(result.status).toBe('verification-failed');
+    expect(result.blocked?.notRolledBack).toBeUndefined();
+    expect(headCommit()).toBe(start);
   });
 });
 
