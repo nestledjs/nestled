@@ -32,7 +32,8 @@ overrides:
   zod: ^4.6.7
   # Security floors for transitive dependencies (Dependabot, 2026-12-08). Each
   # entry lifts only the vulnerable versions, to the patched release in the same
-  # major line, so no consumer moves across a breaking range.
+  # major line, so no consumer moves across a breaking range, except the three
+  # dev-server floors at the end (toml, uuid, websocket-driver), noted there.
   '@babel/plugin-transform-modules-systemjs@<7.29.4': ^7.29.4
   '@graphql-tools/utils@>=12 <12.0.2': ^12.0.2
   '@isaacs/brace-expansion@<5.0.1': ^5.0.1
