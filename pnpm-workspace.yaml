@@ -85,4 +85,12 @@ overrides:
   'glob@<14.0.6': ^14.0.6
   'minimatch@>=7 <11.0.8': ^11.0.12
   'semver@>=5 <5.7.3': ^5.7.3
+  'semver@>=6 <6.3.2': ^6.3.2
+  'semver@>=7 <7.8.6': ^7.8.6
   'test-exclude@<7': ^8.0.0
+  # nx 24.0 and verdaccio call minimatch.makeRe, which 11 removed: with it, any `nx --projects`
+  # pattern that is not an exact project name crashes. nx 24.1 no longer uses it, so drop the nx
+  # line with that upgrade.
+  'nx>minimatch': 10.2.5
+  '@verdaccio/core>minimatch': 10.2.6
+  '@verdaccio/utils>minimatch': 10.2.6
