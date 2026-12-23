@@ -1,3 +1,11 @@
+## 4.1.0
+
+### Changed
+
+- **Requires Nx 24.1.** `@nx/devkit`, `@nx/js` and `@nx/nest` move from 24.0.5 to 24.1.1, which use
+  minimatch 11. A workspace on Nx 24.0 should stay on 4.0.x until it moves to 24.1. The generators'
+  own code and output are unchanged.
+
 ## 4.0.0
 
 ### ⚠️ Breaking
