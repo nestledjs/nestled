@@ -83,14 +83,16 @@ overrides:
   # later majors dropped, so it moves to the release that uses the current one.
   'css-what@>=3 <8.1.0': ^8.1.0
   'glob@<14.0.6': ^14.0.6
-  'minimatch@>=7 <11.0.8': ^11.0.12
+  'minimatch@>=7 <11.0.10': ^11.0.12
   'semver@>=5 <5.7.3': ^5.7.3
   'semver@>=6 <6.3.2': ^6.3.2
   'semver@>=7 <7.8.6': ^7.8.6
   'test-exclude@<7': ^8.0.0
-  # verdaccio calls minimatch.makeRe, which 11 removed, so it keeps the 10 line it had.
-  '@verdaccio/core>minimatch': 10.2.6
-  '@verdaccio/utils>minimatch': 10.2.6
+  # svgo 4 still uses css-select 6, which asks for domutils 3; only domutils 4.1 has the fix
+  # (Dependabot, 2026-12-24). css-select's CommonJS build loads it through require(esm), Node 22.12+.
+  'css-select@6>domutils': ^4.1.0
   # jest-environment-jsdom still asks for jsdom 26, whose parse5 7 has no fixed release.
   'jest-environment-jsdom>jsdom': ~29.0.2
+  # Its @types/jsdom 21 still names parse5 7 (type imports only); parse5 8 keeps the Token types.
+  '@types/jsdom>parse5': ^8.1.1
   'mysql2@<3.25.0': 3.25.0
