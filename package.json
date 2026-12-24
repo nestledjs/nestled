@@ -124,7 +124,6 @@
     "tslib": "^2.3.0",
     "typescript": "6.0.3",
     "typescript-eslint": "8.72.2",
-    "verdaccio": "6.9.3",
     "vite": "7.3.8",
     "vite-plugin-dts": "~4.5.0",
     "vitest": "4.1.12",
