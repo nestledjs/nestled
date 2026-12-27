@@ -1,0 +1,356 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { parseManifest } from './manifest';
+import { readUpgradeLog, StackException, writeUpgradeLog } from './baseline';
+import {
+  exceptionFor,
+  findStackManifests,
+  formatStackChanges,
+  isAlignableSpecifier,
+  planStackSync,
+  stackDrift,
+  stackTargetRelease,
+} from './stack';
+
+let dir: string;
+
+function writePkg(rel: string, pkg: Record<string, unknown>, indent: string | number = 2): void {
+  const file = join(dir, rel);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(pkg, null, indent)}\n`);
+}
+
+function readPkg(rel: string): Record<string, any> {
+  return JSON.parse(readFileSync(join(dir, rel), 'utf8'));
+}
+
+/** Apply a plan's writes, as apply does. */
+function writePlan(plan: ReturnType<typeof planStackSync>): void {
+  for (const write of plan.writes) writeFileSync(write.path, write.contents);
+}
+
+const STACK = { react: '19.3.0', 'react-dom': '19.3.0', '@types/react': '19.3.1', mjml: '5.1.0' };
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'nestled-stack-'));
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+describe('manifest stack field', () => {
+  const base = ['schemaVersion: 1', 'channels:', '  stable: "2026.02.0"', 'releases:', '  - id: "2026.02.0"'];
+
+  it('parses a release stack as a map of exact versions', () => {
+    const manifest = parseManifest([...base, '    stack:', '      react: 19.3.0', '      "@types/react": "19.3.1"'].join('\n'));
+    expect(manifest.releases[0].stack).toEqual({ react: '19.3.0', '@types/react': '19.3.1' });
+  });
+
+  it('reads a manifest written before the stack existed, with no stack on its releases', () => {
+    const manifest = parseManifest([...base, '    notes: []'].join('\n'));
+    expect(manifest.releases[0]).not.toHaveProperty('stack');
+  });
+
+  it('refuses a range, a number, or a stack that is not a map', () => {
+    expect(() => parseManifest([...base, '    stack:', '      react: ^19.3.0'].join('\n'))).toThrow(/not an exact version/);
+    expect(() => parseManifest([...base, '    stack:', '      left-pad: 1.0'].join('\n'))).toThrow(/not an exact version/);
+    expect(() => parseManifest([...base, '    stack: [react]'].join('\n'))).toThrow(/not a map/);
+  });
+
+  it('accepts prerelease versions', () => {
+    const manifest = parseManifest([...base, '    stack:', '      nx: 24.2.0-beta.1'].join('\n'));
+    expect(manifest.releases[0].stack).toEqual({ nx: '24.2.0-beta.1' });
+  });
+});
+
+describe('isAlignableSpecifier', () => {
+  it('leaves workspace, link, file and other non-registry specifiers alone', () => {
+    for (const spec of ['workspace:*', 'workspace:^1.0.0', 'link:../lib', 'file:../lib', 'catalog:', 'npm:other@1.0.0', 'github:a/b', 'https://x/y.tgz', './local']) {
+      expect(isAlignableSpecifier(spec)).toBe(false);
+    }
+    for (const spec of ['^19.0.0', '~19.0.0', '19.0.0', '>=18', 'latest', '*']) {
+      expect(isAlignableSpecifier(spec)).toBe(true);
+    }
+  });
+});
+
+describe('planStackSync', () => {
+  it('aligns a stack package where it is declared and never adds one where it is absent', () => {
+    writePkg('package.json', { name: 'root', dependencies: { react: '^19.0.0', lodash: '^4.0.0' } });
+    const plan = planStackSync(dir, STACK);
+    writePlan(plan);
+    const pkg = readPkg('package.json');
+    expect(pkg.dependencies).toEqual({ react: '19.3.0', lodash: '^4.0.0' });
+    expect(pkg.devDependencies).toBeUndefined();
+    expect(pkg.dependencies['react-dom']).toBeUndefined();
+    expect(pkg.dependencies.mjml).toBeUndefined();
+  });
+
+  it('writes the exact stack version, replacing a caret, a tilde or another exact version', () => {
+    writePkg('package.json', {
+      dependencies: { react: '^19.0.0', 'react-dom': '~19.2.0' },
+      devDependencies: { '@types/react': '19.1.0' },
+    });
+    const plan = planStackSync(dir, STACK);
+    expect(plan.changes.map((c) => [c.field, c.name, c.from, c.to])).toEqual([
+      ['dependencies', 'react', '^19.0.0', '19.3.0'],
+      ['dependencies', 'react-dom', '~19.2.0', '19.3.0'],
+      ['devDependencies', '@types/react', '19.1.0', '19.3.1'],
+    ]);
+    writePlan(plan);
+    expect(readPkg('package.json').dependencies).toEqual({ react: '19.3.0', 'react-dom': '19.3.0' });
+    expect(readPkg('package.json').devDependencies).toEqual({ '@types/react': '19.3.1' });
+  });
+
+  it('leaves workspace:, link: and file: specifiers alone', () => {
+    writePkg('package.json', {
+      dependencies: { react: 'workspace:*', 'react-dom': 'link:../react-dom', mjml: 'file:../mjml' },
+    });
+    const plan = planStackSync(dir, STACK);
+    expect(plan.writes).toEqual([]);
+    expect(plan.changes).toEqual([]);
+  });
+
+  it('never touches pnpm.overrides, resolutions or overrides', () => {
+    const pkg = {
+      dependencies: { react: '^19.0.0' },
+      pnpm: { overrides: { react: '18.2.0' } },
+      resolutions: { react: '18.2.0' },
+      overrides: { react: '18.2.0' },
+    };
+    writePkg('package.json', pkg);
+    writePlan(planStackSync(dir, STACK));
+    const after = readPkg('package.json');
+    expect(after.dependencies.react).toBe('19.3.0');
+    expect(after.pnpm).toEqual({ overrides: { react: '18.2.0' } });
+    expect(after.resolutions).toEqual({ react: '18.2.0' });
+    expect(after.overrides).toEqual({ react: '18.2.0' });
+  });
+
+  it('aligns peerDependencies too', () => {
+    writePkg('libs/ui/package.json', { name: 'ui', peerDependencies: { react: '>=18' } });
+    writePlan(planStackSync(dir, STACK));
+    expect(readPkg('libs/ui/package.json').peerDependencies).toEqual({ react: '19.3.0' });
+  });
+
+  it('covers the root and apps/*, libs/*, packages/* one level down, skipping node_modules', () => {
+    writePkg('package.json', { dependencies: { react: '^19.0.0' } });
+    writePkg('apps/web/package.json', { dependencies: { react: '^19.0.0' } });
+    writePkg('libs/ui/package.json', { devDependencies: { react: '^19.0.0' } });
+    writePkg('packages/kit/package.json', { dependencies: { mjml: '^4.0.0' } });
+    writePkg('apps/web/node_modules/react/package.json', { name: 'react', dependencies: { react: '1.0.0' } });
+    writePkg('node_modules/react/package.json', { name: 'react', dependencies: { react: '1.0.0' } });
+    writePkg('libs/group/deep/package.json', { dependencies: { react: '^19.0.0' } });
+    writePkg('tools/scripts/package.json', { dependencies: { react: '^19.0.0' } });
+
+    expect(findStackManifests(dir)).toEqual([
+      'package.json',
+      'apps/web/package.json',
+      'libs/ui/package.json',
+      'packages/kit/package.json',
+    ]);
+    writePlan(planStackSync(dir, STACK));
+    expect(readPkg('apps/web/package.json').dependencies.react).toBe('19.3.0');
+    expect(readPkg('libs/ui/package.json').devDependencies.react).toBe('19.3.0');
+    expect(readPkg('packages/kit/package.json').dependencies.mjml).toBe('5.1.0');
+    // outside the covered set: untouched
+    expect(readPkg('libs/group/deep/package.json').dependencies.react).toBe('^19.0.0');
+    expect(readPkg('tools/scripts/package.json').dependencies.react).toBe('^19.0.0');
+    expect(readPkg('apps/web/node_modules/react/package.json').dependencies.react).toBe('1.0.0');
+  });
+
+  it('skips a symlinked package.json, which would change a file outside the project', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'nestled-outside-'));
+    try {
+      writeFileSync(join(outside, 'package.json'), JSON.stringify({ dependencies: { react: '^19.0.0' } }));
+      mkdirSync(join(dir, 'apps'), { recursive: true });
+      symlinkSync(outside, join(dir, 'apps', 'linked'));
+      expect(findStackManifests(dir)).toEqual([]);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('is a no-op when the project is already aligned', () => {
+    writePkg('package.json', { dependencies: { react: '19.3.0', 'react-dom': '19.3.0' } });
+    const plan = planStackSync(dir, STACK);
+    expect(plan.writes).toEqual([]);
+    expect(plan.changes).toEqual([]);
+  });
+
+  it('keeps the file indentation and trailing newline', () => {
+    writePkg('package.json', { dependencies: { react: '^19.0.0' } }, '\t');
+    writePlan(planStackSync(dir, STACK));
+    expect(readFileSync(join(dir, 'package.json'), 'utf8')).toBe('{\n\t"dependencies": {\n\t\t"react": "19.3.0"\n\t}\n}\n');
+  });
+
+  it('skips a package covered by a whole-project exception everywhere', () => {
+    writePkg('package.json', { dependencies: { react: '^19.0.0', 'react-dom': '^19.0.0' } });
+    writePkg('apps/mobile/package.json', { dependencies: { react: '19.1.0' } });
+    const exceptions: Record<string, StackException> = { react: { version: '19.1.0', reason: 'Held for a reason.' } };
+    const plan = planStackSync(dir, STACK, exceptions);
+    writePlan(plan);
+    expect(readPkg('package.json').dependencies).toEqual({ react: '^19.0.0', 'react-dom': '19.3.0' });
+    expect(readPkg('apps/mobile/package.json').dependencies.react).toBe('19.1.0');
+    expect(plan.excepted.map((e) => e.manifest)).toEqual(['package.json', 'apps/mobile/package.json']);
+  });
+
+  it('applies a path-scoped exception only to package.json files under those paths', () => {
+    writePkg('package.json', { dependencies: { react: '^19.0.0' } });
+    writePkg('apps/mobile/package.json', { dependencies: { react: '19.1.0' } });
+    writePkg('apps/mobile-admin/package.json', { dependencies: { react: '19.1.0' } });
+    writePkg('apps/web/package.json', { dependencies: { react: '^19.0.0' } });
+    const exceptions = { react: { version: '19.1.0', paths: ['apps/mobile/'], reason: 'Expo pins React.' } };
+    writePlan(planStackSync(dir, STACK, exceptions));
+    expect(readPkg('apps/mobile/package.json').dependencies.react).toBe('19.1.0');
+    // a sibling whose name merely starts with the path is not under it
+    expect(readPkg('apps/mobile-admin/package.json').dependencies.react).toBe('19.3.0');
+    expect(readPkg('apps/web/package.json').dependencies.react).toBe('19.3.0');
+    expect(readPkg('package.json').dependencies.react).toBe('19.3.0');
+  });
+
+  it('matches exception paths with or without ./ and trailing slashes', () => {
+    const exceptions = { react: { paths: ['./apps/mobile'] } };
+    expect(exceptionFor(exceptions, 'react', 'apps/mobile/package.json')).toBeDefined();
+    expect(exceptionFor(exceptions, 'react', 'apps/web/package.json')).toBeUndefined();
+    expect(exceptionFor(exceptions, 'react', 'package.json')).toBeUndefined();
+    expect(exceptionFor(exceptions, 'react-dom', 'apps/mobile/package.json')).toBeUndefined();
+    expect(exceptionFor({ react: { paths: [] } }, 'react', 'package.json')).toBeDefined();
+  });
+});
+
+describe('formatStackChanges', () => {
+  it('lists each distinct change once as name@old→new', () => {
+    const changes = [
+      { manifest: 'package.json', field: 'dependencies' as const, name: 'react', from: '^19.0.0', to: '19.3.0' },
+      { manifest: 'apps/web/package.json', field: 'dependencies' as const, name: 'react', from: '^19.0.0', to: '19.3.0' },
+      { manifest: 'libs/ui/package.json', field: 'peerDependencies' as const, name: 'react', from: '>=18', to: '19.3.0' },
+    ];
+    expect(formatStackChanges(changes)).toEqual(['react@^19.0.0→19.3.0', 'react@>=18→19.3.0']);
+  });
+});
+
+describe('stackDrift', () => {
+  it('reports an entry whose declared specifier differs', () => {
+    writePkg('package.json', { dependencies: { react: '^19.0.0', 'react-dom': '19.3.0' } });
+    const report = stackDrift(dir, STACK);
+    expect(report.lockfile).toBeUndefined();
+    expect(report.entries.filter((e) => e.drift).map((e) => e.name)).toEqual(['react']);
+  });
+
+  it('reports a lockfile-resolved version that differs even when the specifier matches (pnpm v9)', () => {
+    writePkg('package.json', { dependencies: { react: '19.3.0' } });
+    writePkg('apps/web/package.json', { dependencies: { 'react-dom': '19.3.0' } });
+    writeFileSync(
+      join(dir, 'pnpm-lock.yaml'),
+      [
+        "lockfileVersion: '9.0'",
+        'importers:',
+        '  .:',
+        '    dependencies:',
+        '      react:',
+        '        specifier: 19.3.0',
+        '        version: 19.2.0',
+        '  apps/web:',
+        '    dependencies:',
+        '      react-dom:',
+        '        specifier: 19.3.0',
+        '        version: 19.3.0(react@19.3.0)',
+      ].join('\n'),
+    );
+    const report = stackDrift(dir, STACK);
+    expect(report.lockfile).toBe('pnpm-lock.yaml');
+    const react = report.entries.find((e) => e.name === 'react');
+    expect(react).toMatchObject({ declared: '19.3.0', resolved: '19.2.0', drift: true });
+    const reactDom = report.entries.find((e) => e.name === 'react-dom');
+    expect(reactDom).toMatchObject({ manifest: 'apps/web/package.json', resolved: '19.3.0', drift: false });
+  });
+
+  it('reads a pnpm v5 lockfile and an npm lockfile', () => {
+    writePkg('package.json', { dependencies: { react: '19.3.0' } });
+    writeFileSync(join(dir, 'pnpm-lock.yaml'), ['lockfileVersion: 5.4', 'dependencies:', '  react: 19.0.0_abc'].join('\n'));
+    expect(stackDrift(dir, STACK).entries[0]).toMatchObject({ resolved: '19.0.0', drift: true });
+    rmSync(join(dir, 'pnpm-lock.yaml'));
+    writeFileSync(
+      join(dir, 'package-lock.json'),
+      JSON.stringify({ lockfileVersion: 3, packages: { '': {}, 'node_modules/react': { version: '19.3.0' } } }),
+    );
+    expect(stackDrift(dir, STACK).entries[0]).toMatchObject({ resolved: '19.3.0', drift: false });
+  });
+
+  it('compares an excepted entry with the exception version, and leaves non-registry specifiers out', () => {
+    writePkg('package.json', { dependencies: { react: '19.3.0', mjml: 'workspace:*' } });
+    writePkg('apps/mobile/package.json', { dependencies: { react: '19.1.0' } });
+    writePkg('apps/legacy/package.json', { dependencies: { react: '18.3.0' } });
+    const exceptions = {
+      react: { version: '19.1.0', paths: ['apps/mobile', 'apps/legacy'], reason: 'Expo pins React.' },
+    };
+    const report = stackDrift(dir, STACK, exceptions);
+    expect(report.entries.map((e) => [e.manifest, e.expected, e.drift, Boolean(e.exception)])).toEqual([
+      ['package.json', '19.3.0', false, false],
+      ['apps/legacy/package.json', '19.1.0', true, true],
+      ['apps/mobile/package.json', '19.1.0', false, true],
+    ]);
+  });
+
+  it('never counts an exception without a version as drift', () => {
+    writePkg('package.json', { dependencies: { react: '18.0.0' } });
+    expect(stackDrift(dir, STACK, { react: { reason: 'Kept.' } }).entries[0].drift).toBe(false);
+  });
+});
+
+describe('stackTargetRelease', () => {
+  it('is the newest release on the channel, or the baseline when that is further on', () => {
+    const manifest = parseManifest(
+      [
+        'schemaVersion: 1',
+        'channels:',
+        '  stable: "2026.02.0"',
+        'releases:',
+        '  - id: "2026.01.0"',
+        '  - id: "2026.02.0"',
+        '  - id: "2026.03.0"',
+      ].join('\n'),
+    );
+    const log = (baselineRelease: string) => ({ template: { channel: 'stable', baselineRelease }, upgrades: {} });
+    expect(stackTargetRelease(manifest, log('2026.01.0'))?.id).toBe('2026.02.0');
+    expect(stackTargetRelease(manifest, log('2026.03.0'))?.id).toBe('2026.03.0');
+  });
+});
+
+describe('upgrade log stack fields', () => {
+  const LEDGER = `template:
+  channel: stable
+  baselineRelease: 2026.02.0
+upgrades:
+  note-1: applied
+# Kept by hand.
+stackExceptions:
+  react:
+    version: 19.1.0 # what we keep
+    paths: [apps/mobile]
+    reason: "Expo pins React until the next SDK."
+`;
+
+  it('reads stackExceptions and writes the stack record without touching them', () => {
+    mkdirSync(join(dir, '.nestled'));
+    writeFileSync(join(dir, '.nestled', 'upgrade-log.yaml'), LEDGER);
+    const log = readUpgradeLog(dir);
+    expect(log.stackExceptions).toEqual({
+      react: { version: '19.1.0', paths: ['apps/mobile'], reason: 'Expo pins React until the next SDK.' },
+    });
+    log.stack = { release: '2026.02.0', syncedAt: '2026-12-27T00:00:00.000Z', changed: ['react-dom@^19.0.0→19.3.0'] };
+    writeUpgradeLog(dir, log);
+    const text = readFileSync(join(dir, '.nestled', 'upgrade-log.yaml'), 'utf8');
+    expect(text).toContain('# Kept by hand.');
+    expect(text).toContain('version: 19.1.0 # what we keep');
+    expect(readUpgradeLog(dir).stack).toEqual(log.stack);
+  });
+
+  it('omits both fields from a ledger that has neither', () => {
+    writeUpgradeLog(dir, { template: { baselineRelease: '2026.01.0' }, upgrades: {} });
+    const text = readFileSync(join(dir, '.nestled', 'upgrade-log.yaml'), 'utf8');
+    expect(text).not.toContain('stack');
+    expect(readUpgradeLog(dir)).not.toHaveProperty('stack');
+  });
+});

@@ -113,13 +113,88 @@ npx @nestledjs/upgrades apply --project .     # record-then-advance, on your bra
 nestled-update apply --branch --pr            # unattended: upgrade branch + PR
 ```
 
+## Stack alignment (0.5.0)
+
+Every app cloned from the template should run the same versions of the same
+libraries. Each feed release carries the **stack** it was tested with, a map of
+package names to exact versions copied from the template's
+`.nestled-updates/stack.yaml`:
+
+```yaml
+releases:
+  - id: "2027.01.0"
+    stack:
+      react: 19.3.0
+      react-dom: 19.3.0
+      mjml: 5.1.0
+```
+
+After applying pending notes, `apply` runs a **stack sync** with the stack of the
+release the project's baseline ends on: the newest release it applied, or, when
+nothing was pending, the release it was already on.
+
+- **Align-if-present.** In the root `package.json` and in each `apps/*`, `libs/*`
+  and `packages/*` one level down, every `dependencies`, `devDependencies` and
+  `peerDependencies` entry naming a stack package is set to the stack's exact
+  version. A package the project doesn't declare is never added.
+- **Left alone:** `workspace:`, `link:` and `file:` specifiers (and other
+  non-registry ones: `catalog:`, `npm:` aliases, git and URL sources),
+  `pnpm.overrides`, `overrides` and `resolutions`, and anything covered by an
+  exception.
+- **Only when something changed:** the install runs (`pnpm install`, updating
+  the lockfile), the change is committed as `Sync Nestled stack to release <id>`
+  on the current branch, and the same verification as a package-release note
+  runs. A failed install or verification rolls the whole run back, like any
+  other step. Success is recorded in `.nestled/upgrade-log.yaml`:
+
+  ```yaml
+  stack:
+    release: "2027.01.0"
+    syncedAt: "2027-01-05T10:00:00.000Z"
+    changed:
+      - react@^19.0.0→19.3.0
+  ```
+
+- When the project is already aligned, nothing is written, installed, verified
+  or committed. When nothing was pending and the tree is dirty (without
+  `--allow-dirty`), HEAD is detached, or a git operation is in progress, `apply`
+  reports the changes it would make instead of failing.
+- A release with no `stack` (every release published before 0.5.0) means no
+  stack sync.
+
+### Exceptions
+
+A project that must keep a package at another version records it in
+`.nestled/upgrade-log.yaml`, with the reason:
+
+```yaml
+stackExceptions:
+  react:
+    version: 19.1.0          # what this project keeps
+    paths: [apps/mobile]     # optional; omit for the whole project
+    reason: Expo SDK 54 pins React 19.1 until the Expo 58 upgrade.
+```
+
+With `paths`, the exception covers only `package.json` files at or under those
+directories. `apply` never writes `stackExceptions`.
+
+### Drift
+
+`nestled-update stack` (and the end of `nestled-update status`) compares every
+declared stack package with the stack of the newest release on the project's
+channel: the declared specifier, and the version resolved in `pnpm-lock.yaml`
+(or `package-lock.json`). It lists each entry that differs and the active
+exceptions; an excepted entry is compared with the exception's `version`. It
+changes nothing.
+
 ## CLI
 
 ```bash
 nestled-update init      # establish this clone's baseline + channel
 nestled-update check     # show pending upgrades (no changes)
-nestled-update status    # show channel, baseline, applied history
-nestled-update apply     # apply pending upgrades on the current branch
+nestled-update status    # show channel, baseline, applied history, stack drift
+nestled-update stack     # show drift from the Nestled stack (no changes)
+nestled-update apply     # apply pending upgrades, then align the stack, on the current branch
 ```
 
 ## How it reads the feed

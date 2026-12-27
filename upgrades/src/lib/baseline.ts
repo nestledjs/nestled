@@ -59,9 +59,34 @@ export interface TemplateState {
 export type LedgerRecord = { status?: Outcome | string; [field: string]: unknown };
 export type LedgerEntry = Outcome | LedgerRecord;
 
+/**
+ * A package this project keeps at another version than the stack's, with the reason. Without
+ * `paths` it covers every package.json in the project; with `paths`, only package.json files at or
+ * under those directories (relative to the project). Stack sync never touches a covered entry.
+ */
+export interface StackException {
+  /** The version this project keeps (informational; drift is reported against it). */
+  version?: string;
+  paths?: string[];
+  reason?: string;
+}
+
+/** The last stack sync `apply` made, as recorded under `stack:` in the upgrade log. */
+export interface StackRecord {
+  /** The release whose stack was applied. */
+  release: string;
+  syncedAt: string;
+  /** `name@old→new`, one per distinct change. */
+  changed: string[];
+}
+
 export interface UpgradeLog {
   template: TemplateState;
   upgrades: Record<string, LedgerEntry>;
+  /** Written by `apply` after a stack sync that changed something. */
+  stack?: StackRecord;
+  /** Written by hand: package name -> exception. Never written by `apply`. */
+  stackExceptions?: Record<string, StackException>;
 }
 
 /** The outcome recorded for a ledger entry, whichever form it takes. */
@@ -147,10 +172,13 @@ export function readUpgradeLog(projectDir: string): UpgradeLog {
     return { template: {}, upgrades: {} };
   }
   const raw = (parse(readFileSync(file, 'utf8')) as Partial<UpgradeLog>) ?? {};
-  return {
+  const log: UpgradeLog = {
     template: raw.template ?? {},
     upgrades: raw.upgrades ?? {},
   };
+  if (raw.stack != null) log.stack = raw.stack;
+  if (raw.stackExceptions != null) log.stackExceptions = raw.stackExceptions;
+  return log;
 }
 
 /**
@@ -199,6 +227,10 @@ export function writeUpgradeLog(projectDir: string, log: UpgradeLog): void {
     } else if (JSON.stringify(previous) !== JSON.stringify(entry)) {
       doc.setIn(['upgrades', id], entry);
     }
+  }
+  // The stack record is ours to write; `stackExceptions` is the operator's and is never touched here.
+  if (log.stack !== undefined && JSON.stringify(before.stack) !== JSON.stringify(log.stack)) {
+    doc.set('stack', log.stack);
   }
   writeFileSync(file, doc.toString({ lineWidth: 0 }), 'utf8');
 }
