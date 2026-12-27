@@ -7,7 +7,9 @@ import {
   readUpgradeLog,
 } from './baseline';
 import { resolveFeed } from './feed';
-import { applyRun, ApplyRunResult } from './apply';
+import { Manifest } from './manifest';
+import { applyRun, ApplyRunResult, StackSyncInfo } from './apply';
+import { stackDrift, stackTargetRelease } from './stack';
 
 interface ParsedArgs {
   command: string;
@@ -115,7 +117,74 @@ function cmdStatus(flags: ParsedArgs['flags']): number {
   for (const [id, entry] of outcomes) {
     console.log(`  ${id}: ${outcomeOf(entry) ?? '(no status)'}`);
   }
+  if (log.stack) {
+    console.log(`last stack sync: release ${log.stack.release} at ${log.stack.syncedAt}`);
+  }
+  // Drift needs the feed; status still works offline, it just says why drift is missing.
+  let manifest: Manifest;
+  try {
+    manifest = resolveFeed(projectDir, log, feedOptions(flags)).manifest;
+  } catch (error) {
+    console.log(`stack:    (feed unavailable: ${(error as Error).message})`);
+    return 0;
+  }
+  console.log('');
+  printStackDrift(projectDir, manifest, log);
   return 0;
+}
+
+/** Print the project's drift from the stack it should be aligned with. Returns the drifted count. */
+function printStackDrift(projectDir: string, manifest: Manifest, log: ReturnType<typeof readUpgradeLog>): number {
+  const release = stackTargetRelease(manifest, log);
+  if (!release?.stack) {
+    console.log(`stack: release ${release?.id ?? '(none)'} carries no stack; nothing to compare.`);
+    return 0;
+  }
+  const report = stackDrift(projectDir, release.stack, log.stackExceptions);
+  const drifted = report.entries.filter((entry) => entry.drift);
+  const lockNote = report.lockfile ? `resolved from ${report.lockfile}` : 'no readable lockfile; declared specifiers only';
+  console.log(`stack: release ${release.id} (${Object.keys(release.stack).length} packages; ${lockNote})`);
+  if (drifted.length === 0) {
+    console.log('  aligned: every declared stack package matches.');
+  } else {
+    console.log(`  ${drifted.length} ${drifted.length === 1 ? 'entry differs' : 'entries differ'}:`);
+    for (const entry of drifted) {
+      const resolved = entry.resolved && entry.resolved !== entry.declared ? `, resolved ${entry.resolved}` : '';
+      const by = entry.exception ? ' (exception)' : '';
+      console.log(`    ${entry.manifest} ${entry.name}: declared ${entry.declared}${resolved}; expected ${entry.expected}${by}`);
+    }
+  }
+  const exceptions = Object.entries(log.stackExceptions ?? {});
+  if (exceptions.length) {
+    console.log('  exceptions:');
+    for (const [name, exception] of exceptions) {
+      const where = exception?.paths?.length ? ` in ${exception.paths.join(', ')}` : '';
+      const version = exception?.version ? ` at ${exception.version}` : '';
+      console.log(`    ${name}${version}${where}${exception?.reason ? ` — ${exception.reason}` : ''}`);
+    }
+  }
+  return drifted.length;
+}
+
+function cmdStack(flags: ParsedArgs['flags']): number {
+  const projectDir = projectDirFrom(flags);
+  const log = readUpgradeLog(projectDir);
+  const feed = resolveFeed(projectDir, log, feedOptions(flags));
+  printStackDrift(projectDir, feed.manifest, log);
+  return 0;
+}
+
+function printStackSync(stack: StackSyncInfo | undefined): void {
+  if (!stack) return;
+  if (stack.skipped) {
+    console.log(`Stack not synced with release ${stack.release}: ${stack.skipped}. It would change:`);
+    for (const change of stack.wouldChange ?? []) console.log(`  • ${change}`);
+  } else if (stack.changed.length) {
+    console.log(`Stack aligned with release ${stack.release}:`);
+    for (const change of stack.changed) console.log(`  • ${change}`);
+  } else {
+    console.log(`Stack already aligned with release ${stack.release}.`);
+  }
 }
 
 function onBranch(result: ApplyRunResult): string {
@@ -126,14 +195,20 @@ function reportApply(result: ApplyRunResult): number {
   switch (result.status) {
     case 'up-to-date':
       console.log(`Up to date on channel "${result.channel}" (baseline ${result.baselineRelease ?? 'unset'}).`);
+      printStackSync(result.stack);
       return 0;
     case 'applied':
-      console.log(`Applied ${result.applied.length} note(s) on ${onBranch(result)}:`);
-      for (const note of result.applied) {
-        const via = note.via3way ? ' (3-way)' : note.alreadyApplied ? ' (already present)' : '';
-        console.log(`  • ${note.id} — ${note.title}${via}`);
+      if (result.applied.length || !result.stack?.changed.length) {
+        console.log(`Applied ${result.applied.length} note(s) on ${onBranch(result)}:`);
+        for (const note of result.applied) {
+          const via = note.via3way ? ' (3-way)' : note.alreadyApplied ? ' (already present)' : '';
+          console.log(`  • ${note.id} — ${note.title}${via}`);
+        }
+      } else {
+        console.log(`No pending notes; committed a stack sync on ${onBranch(result)}.`);
       }
-      console.log(`Baseline advanced to ${result.baselineRelease ?? 'unset'}.`);
+      printStackSync(result.stack);
+      console.log(`Baseline ${result.applied.length ? 'advanced to' : 'at'} ${result.baselineRelease ?? 'unset'}.`);
       if (result.pr?.status === 'created') console.log(`PR: ${result.pr.url}`);
       if (result.pr?.status === 'blocked') console.log(`PR not created: ${result.pr.reason}`);
       return 0;
@@ -150,6 +225,7 @@ function reportApply(result: ApplyRunResult): number {
         console.log(`  • ${note.id} — ${note.title}`);
         console.log(`      ${note.review}`);
       }
+      printStackSync(result.stack);
       console.log(
         `\nBaseline advanced to ${result.baselineRelease ?? 'unset'} (held just below the release with ` +
           `unreviewed work — it stays pending on every future check/apply until you resolve it by ` +
@@ -209,12 +285,16 @@ Usage: nestled-update <command> [options]
 Commands:
   init      Establish the baseline for this clone (from .nestled/template-version or --at)
   check     Show pending upgrades for this project's channel (no changes)
-  status    Show current channel, baseline, feed, and applied history
+  status    Show current channel, baseline, feed, applied history, and drift from the stack
+  stack     Show drift from the Nestled stack: each declared stack package whose specifier or
+            lockfile-resolved version differs, and the project's stackExceptions (no changes)
   apply     Apply pending upgrades on the current branch (all-or-nothing, verified, rollback
             on failure), and move the baseline past every release whose notes are all terminal.
-            Never switches branches unless --branch is given, never overwrites an outcome already
-            in .nestled/upgrade-log.yaml, and never records a note as blocked: a note that
-            cannot go in is reported as needing adaptation and left pending.
+            Then align every package.json that already declares a stack package with the stack
+            of the release the project is on (never adds one; skips stackExceptions), install,
+            commit, and verify. Never switches branches unless --branch is given, never
+            overwrites an outcome already in .nestled/upgrade-log.yaml, and never records a note
+            as blocked: a note that cannot go in is reported as needing adaptation and left pending.
   help      Show this help
 
 Options:
@@ -242,6 +322,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   init: [...COMMON_FLAGS, 'at', 'channel', 'repo'],
   check: COMMON_FLAGS,
   status: COMMON_FLAGS,
+  stack: COMMON_FLAGS,
   apply: [...COMMON_FLAGS, 'verify', 'branch', 'pr', 'base', 'allow-dirty'],
 };
 
@@ -279,6 +360,8 @@ export function run(argv: string[]): number {
         return cmdCheck(flags);
       case 'status':
         return cmdStatus(flags);
+      case 'stack':
+        return cmdStack(flags);
       case 'apply':
         return cmdApply(flags);
       case 'help':

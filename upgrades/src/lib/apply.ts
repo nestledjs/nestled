@@ -31,9 +31,11 @@ import {
   readUpgradeLog,
   recordOutcomeIfUnset,
   SiteConfig,
+  StackRecord,
   UpgradeLog,
   writeUpgradeLog,
 } from './baseline';
+import { findRelease, formatStackChanges, planStackSync, StackPlan } from './stack';
 import { computePending, PendingResult } from './pending';
 import { resolveFeed, ResolveFeedOptions } from './feed';
 import {
@@ -97,6 +99,18 @@ export interface VerificationResult {
   error: string;
 }
 
+/** What the run's stack sync did. */
+export interface StackSyncInfo {
+  /** The release whose stack the project was aligned with. */
+  release: string;
+  /** `name@old→new` for each change made; empty when the project was already aligned. */
+  changed: string[];
+  /** Set when changes were needed but the sync did not run, with why. */
+  skipped?: string;
+  /** With `skipped`: the changes the sync would have made. */
+  wouldChange?: string[];
+}
+
 export interface ApplyRunResult {
   status: RunStatus;
   channel: string;
@@ -107,6 +121,8 @@ export interface ApplyRunResult {
   verification?: VerificationResult[];
   baselineRelease?: string;
   pr?: PrResult;
+  /** Present when the release the project ends on carries a stack. */
+  stack?: StackSyncInfo;
 }
 
 export interface ApplyOptions extends ResolveFeedOptions {
@@ -339,7 +355,26 @@ function releasesForBaseline(manifest: Manifest, pending: PendingResult) {
     }));
 }
 
-function prBody(applied: AppliedNote[], channel: string, ceiling?: string): string {
+/**
+ * Why a run with no pending notes should not go on to sync the stack, or null when it can. These are
+ * the states `apply` refuses for notes; with nothing but the stack to do, they are reported instead of
+ * thrown, so a project that is up to date never fails `apply` on them.
+ */
+function stackSkipReason(projectDir: string, options: ApplyOptions): string | null {
+  if (!isGitRepo(projectDir)) return 'the project is not a git repository';
+  if (!options.allowDirty && hasUncommittedChanges(projectDir)) {
+    return 'the project has uncommitted changes; commit them, or re-run with --allow-dirty';
+  }
+  const branch = currentBranch(projectDir);
+  if ((!branch || branch === 'HEAD') && !options.branch) {
+    return 'HEAD is detached; check out a branch, or pass --branch';
+  }
+  const inProgress = operationsInProgress(projectDir);
+  if (inProgress.length) return `a git operation is in progress (${inProgress.join(', ')})`;
+  return null;
+}
+
+function prBody(applied: AppliedNote[], channel: string, ceiling?: string, stack?: StackSyncInfo): string {
   const clean = applied.filter((note) => !note.review);
   const needsReview = applied.filter((note) => note.review);
   const lines = clean.map((note) => `- ${note.id} — ${note.title}`);
@@ -351,6 +386,9 @@ function prBody(applied: AppliedNote[], channel: string, ceiling?: string): stri
         ...needsReview.flatMap((note) => [`- **${note.id}** — ${note.title}`, '', `  ${note.review}`, '']),
       ]
     : [];
+  const stackSection = stack?.changed.length
+    ? ['', `## Stack aligned with release ${stack.release}`, '', ...stack.changed.map((change) => `- ${change}`)]
+    : [];
   return [
     '## Nestled upgrades',
     '',
@@ -358,6 +396,7 @@ function prBody(applied: AppliedNote[], channel: string, ceiling?: string): stri
     '',
     ...lines,
     ...reviewSection,
+    ...stackSection,
     '',
     '🤖 Applied by nestled-update',
   ].join('\n');
@@ -390,11 +429,38 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   const advance = () => {
     if (pending.ceiling) advanceBaseline(log, releasesForBaseline(feed.manifest, pending));
   };
+  /** The stack sync for the release the project ends on, when that release carries a stack. */
+  const planStackFor = (releaseId: string | undefined): { release: string; plan: StackPlan } | null => {
+    const release = findRelease(feed.manifest, releaseId);
+    if (!release?.stack) return null;
+    return { release: release.id, plan: planStackSync(projectDir, release.stack, log.stackExceptions) };
+  };
+  /** Set when the stack needs changes: the run goes on, with nothing else to do, to make them. */
+  let stackOnly: { release: string; plan: StackPlan } | null = null;
   if (pending.notes.length === 0) {
     const previousBaseline = log.template.baselineRelease;
     advance();
     if (log.template.baselineRelease !== previousBaseline) writeUpgradeLog(projectDir, log);
-    return { status: 'up-to-date', channel, applied: [], baselineRelease: log.template.baselineRelease };
+    const upToDate = (stack?: StackSyncInfo): ApplyRunResult => ({
+      status: 'up-to-date',
+      channel,
+      applied: [],
+      baselineRelease: log.template.baselineRelease,
+      ...(stack ? { stack } : {}),
+    });
+    const candidate = planStackFor(log.template.baselineRelease);
+    if (!candidate) return upToDate();
+    if (!candidate.plan.writes.length) return upToDate({ release: candidate.release, changed: [] });
+    const skipped = stackSkipReason(projectDir, options);
+    if (skipped) {
+      return upToDate({
+        release: candidate.release,
+        changed: [],
+        skipped,
+        wouldChange: formatStackChanges(candidate.plan.changes),
+      });
+    }
+    stackOnly = candidate;
   }
 
   // A note the operator recorded as blocked waits for a person: re-attempting it unattended would
@@ -459,7 +525,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   // off it is not this command's call. Only an explicit `branch` option switches.
   let branch: string | undefined = detached ? undefined : startBranch;
   if (options.branch) {
-    branch = typeof options.branch === 'string' ? options.branch : `nestled-update/${channel}-${pending.ceiling}`;
+    branch =
+      typeof options.branch === 'string'
+        ? options.branch
+        : `nestled-update/${channel}-${pending.ceiling ?? log.template.baselineRelease}`;
   }
   if (wantsPR) {
     if (!branch) throw new Error('HEAD is detached; pass --branch to open a PR from an upgrade branch.');
@@ -520,6 +589,8 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   const ledgerIsOurs = () => !movedAway() && !notRolledBack;
   /** Outcomes this run decided on, recorded only where the ledger has none when it is written. */
   const runOutcomes = new Map<string, Outcome>();
+  /** The stack sync to record; set only once the run has succeeded. */
+  let stackRecord: StackRecord | undefined;
   /**
    * Write the run's outcomes and baseline into the ledger as it is on disk now, not as it was read:
    * a step (a merge during verification) may have brought in outcomes and fields of its own, which
@@ -532,6 +603,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     const current = existsSync(logPathFor(projectDir)) ? readUpgradeLog(projectDir) : log;
     current.upgrades ??= {};
     for (const [id, outcome] of runOutcomes) recordOutcomeIfUnset(current, id, outcome);
+    if (stackRecord) current.stack = stackRecord;
     // Never move a baseline backwards: a merged-in ledger may already be past some of these releases.
     const above = current.template.baselineRelease;
     advanceBaseline(
@@ -541,6 +613,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     writeUpgradeLog(projectDir, current);
     log.template = current.template;
     log.upgrades = current.upgrades;
+    if (current.stack) log.stack = current.stack;
   };
   const movedAwayBlock = (id: string): BlockedInfo => ({
     id,
@@ -728,6 +801,64 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     }
     return false;
   };
+  /**
+   * Commit `touched` as one step of the run, guarded like any step that runs third-party code (commit
+   * hooks), and remember the commit so finalization can check it survived. Returns why the step was
+   * held, or null.
+   */
+  const commitStep = (id: string, message: string, touched: Set<string>): BlockedInfo | null => {
+    // HEAD's reflog before the commit: a post-commit hook can move HEAD again before `commitPaths`
+    // returns, so the step's own commit is found in the entries the commit step added.
+    const reflogBefore = reflogLength();
+    const headBeforeCommit = gitOutput(root, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+    const expectCommit = hasChangesIn([...touched]);
+    // Only the step's own paths, even on a clean start: `add -A` would also sweep in an ignored file a
+    // step merely un-ignored, which a later `reset --hard` would then delete.
+    const commit = guarded(() => commitPaths(root, message, [...touched]));
+    if (movedAway()) return movedAwayBlock(id);
+    const clobberBlock = uncommittedBlock(id, commit.clobbered);
+    if (clobberBlock) return clobberBlock;
+    if (!commit.result) {
+      return { id, reason: 'Committing the upgrade failed; a commit hook may have rejected it.', needsAdaptation: true };
+    }
+    // The step's commit (or HEAD, when it committed nothing); finalization requires both to still be
+    // in HEAD's history, so a hook that dropped the commit it was run for is caught.
+    const made = commitMadeSince(reflogBefore, headBeforeCommit);
+    // Something was there to commit, yet no commit can be found (no reflog entry): its survival can't
+    // be checked, so finalization refuses.
+    if (made !== undefined || expectCommit) noteHeads.push({ id, sha: made ?? '' });
+    noteHeads.push({ id, sha: gitOutput(root, ['rev-parse', 'HEAD']) });
+    return null;
+  };
+  /** Write the stack plan, install, and commit it, as one guarded step. Returns why it was held, or null. */
+  function syncStack(release: string, plan: StackPlan): BlockedInfo | null {
+    const id = `stack sync (release ${release})`;
+    const hint =
+      'To keep a package at another version, record it under stackExceptions in .nestled/upgrade-log.yaml.';
+    const lockfile = lockfilePath(projectDir);
+    // An install writes through a linked lockfile to a file elsewhere, which no rollback could find.
+    if (lockfile && (lstatSync(lockfile).isSymbolicLink() || throughLink(projectDir, lockfile))) {
+      return { id, reason: `${fromAbsolute(lockfile)} is a symlink; align the stack and update the lockfile by hand.` };
+    }
+    const targets = [...plan.writes.map((write) => write.path), ...(lockfile ? [lockfile] : [])].map(fromAbsolute);
+    const dirty = uncommittedBlock(id, targets);
+    if (dirty) return dirty;
+    changes.willTouch(targets);
+    const touched = new Set(targets);
+    const step = guarded(() => {
+      for (const write of plan.writes) writeFileSync(write.path, write.contents);
+      return updateLockfile(projectDir);
+    });
+    if (movedAway()) return movedAwayBlock(id);
+    step.sideEffects.forEach((path) => touched.add(path));
+    const clobbered = uncommittedBlock(id, step.clobbered);
+    if (clobbered) return clobbered;
+    if (step.result.status !== 0) {
+      return { id, reason: `The install after aligning the stack failed. ${hint}`, output: step.result.reason };
+    }
+    const committed = commitStep(id, `Sync Nestled stack to release ${release}`, touched);
+    return committed ? { ...committed, needsAdaptation: undefined } : null;
+  }
   let blocked: BlockedInfo | null = null;
   /**
    * Set to the releaseId of the first note carrying `review`. Baseline must not advance past
@@ -828,38 +959,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
 
     if (note.review) entry.review = note.review;
 
-    const message = `Apply Nestled upgrade ${note.id}`;
     // Commit hooks run third-party code too (formatters, generators), so committing is guarded.
-    // Only the note's own paths, even on a clean start: `add -A` would also sweep in an ignored file a
-    // step merely un-ignored, which a later `reset --hard` would then delete.
-    // HEAD's reflog before the commit: a post-commit hook can move HEAD again before `commitPaths`
-    // returns, so the note's own commit is found in the entries the commit step added.
-    const reflogBefore = reflogLength();
-    const headBeforeCommit = gitOutput(root, ['rev-parse', '--verify', '--quiet', 'HEAD']);
-    const expectCommit = hasChangesIn([...noteTouched]);
-    const commit = guarded(() => commitPaths(root, message, [...noteTouched]));
-    if (movedAway()) {
-      blocked = movedAwayBlock(note.id);
-      break;
-    }
-    blocked = uncommittedBlock(note.id, commit.clobbered);
+    blocked = commitStep(note.id, `Apply Nestled upgrade ${note.id}`, noteTouched);
     if (blocked) break;
-    if (!commit.result) {
-      blocked = {
-        id: note.id,
-        reason: 'Committing the upgrade failed; a commit hook may have rejected it.',
-        needsAdaptation: true,
-      };
-      break;
-    }
     applied.push({ note, entry });
-    // The note's commit (or HEAD, when it committed nothing); finalization requires both to still be
-    // in HEAD's history, so a hook that dropped the commit it was run for is caught.
-    const made = commitMadeSince(reflogBefore, headBeforeCommit);
-    // Something was there to commit, yet no commit can be found (no reflog entry): its survival can't
-    // be checked, so finalization refuses.
-    if (made !== undefined || expectCommit) noteHeads.push({ id: note.id, sha: made ?? '' });
-    noteHeads.push({ id: note.id, sha: gitOutput(root, ['rev-parse', 'HEAD']) });
 
     // A note with no mechanical component at all (pure `intent-only`) still reaches here with
     // nothing to commit beyond a no-op; committing is a no-op when nothing changed. Either way,
@@ -868,6 +971,50 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     if (entry.review) {
       reviewReleaseId = note.releaseId;
       break;
+    }
+  }
+
+  // Hold the baseline just below reviewReleaseId, not just below `pending.ceiling`: computePending
+  // stops re-offering a release once the baseline passes it, terminal-note-status or not (see
+  // pending.ts). Advancing past an unreviewed note would make `review` unrecoverable — the only
+  // durable record left would be the ledger's bare `needs-review` string. Held back, `check` keeps
+  // re-fetching and re-printing the note's `review` text on every run until someone resolves it by
+  // hand-editing this entry to a terminal outcome, the same way `blocked` already works. Only within
+  // a published channel: with no ceiling, nothing may advance (fail safe).
+  const eligibleReleases = pending.ceiling
+    ? releasesForBaseline(feed.manifest, pending).filter(
+        (release) => !reviewReleaseId || compareReleaseId(release.id, reviewReleaseId) < 0,
+      )
+    : [];
+
+  /**
+   * Stack sync: align the project with the stack of the release its baseline will be at once this
+   * run's outcomes are recorded (the newest release it applied, or the one it was already on). Only
+   * package.json entries that already declare a stack package change; nothing is added. One commit,
+   * then the same verification as the notes; a failure rolls back the whole run, like any step.
+   */
+  let stackSync: { release: string; plan: StackPlan } | null = null;
+  let stackAligned: string | undefined;
+  if (!blocked) {
+    let candidate = stackOnly;
+    if (!candidate) {
+      const simulated: UpgradeLog = { template: { ...log.template }, upgrades: structuredClone(log.upgrades) };
+      for (const [id, outcome] of runOutcomes) recordOutcomeIfUnset(simulated, id, outcome);
+      for (const { note, entry } of applied) {
+        const outcome: Outcome = entry.review ? 'needs-review' : entry.alreadyApplied ? 'superseded' : 'applied';
+        recordOutcomeIfUnset(simulated, note.id, outcome);
+      }
+      const above = simulated.template.baselineRelease;
+      advanceBaseline(
+        simulated,
+        eligibleReleases.filter((release) => !above || compareReleaseId(release.id, above) > 0),
+      );
+      candidate = planStackFor(simulated.template.baselineRelease);
+    }
+    if (candidate && !candidate.plan.writes.length) stackAligned = candidate.release;
+    if (candidate?.plan.writes.length) {
+      stackSync = candidate;
+      blocked = syncStack(candidate.release, candidate.plan);
     }
   }
 
@@ -898,7 +1045,8 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     options.verification ?? (noteVerification.length ? noteVerification : config.verification ?? inferVerification(projectDir));
   // Where the applied notes left HEAD: finalization requires verification to have kept that history.
   const appliedHead = gitOutput(root, ['rev-parse', 'HEAD']);
-  const guardedVerification = applied.length ? guarded(() => runVerification(projectDir, commands, movedAway)) : null;
+  const guardedVerification =
+    applied.length || stackSync ? guarded(() => runVerification(projectDir, commands, movedAway)) : null;
   const verification = guardedVerification?.result ?? [];
   const failed = verification.find((item) => item.status !== 0);
   if (failed) {
@@ -979,25 +1127,25 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     else if (entry.alreadyApplied) outcome = 'superseded';
     runOutcomes.set(note.id, outcome);
   }
-  // Hold the baseline just below reviewReleaseId, not just below `pending.ceiling`: computePending
-  // stops re-offering a release once the baseline passes it, terminal-note-status or not (see
-  // pending.ts). Advancing past an unreviewed note would make `review` unrecoverable — the only
-  // durable record left would be the ledger's bare `needs-review` string. Held back, `check` keeps
-  // re-fetching and re-printing the note's `review` text on every run until someone resolves it by
-  // hand-editing this entry to a terminal outcome, the same way `blocked` already works.
-  const eligibleReleases = releasesForBaseline(feed.manifest, pending).filter(
-    (release) => !reviewReleaseId || compareReleaseId(release.id, reviewReleaseId) < 0,
-  );
+  let stack: StackSyncInfo | undefined;
+  if (stackSync) {
+    const changed = formatStackChanges(stackSync.plan.changes);
+    stackRecord = { release: stackSync.release, syncedAt: new Date().toISOString(), changed };
+    stack = { release: stackSync.release, changed };
+  } else if (stackAligned) {
+    stack = { release: stackAligned, changed: [] };
+  }
   persist(eligibleReleases);
 
   let pr: PrResult | undefined;
   // `branch` is named and is not the base: checked before the run started.
-  if (wantsPR && applied.length && branch) {
+  if (wantsPR && (applied.length || stackSync) && branch) {
+    const upTo = pending.ceiling ?? stackSync?.release;
     pr = pushAndCreatePR(projectDir, {
       branch,
       base: prBase,
-      title: `Nestled upgrades up to ${pending.ceiling}`,
-      body: prBody(applied.map((a) => a.entry), channel, pending.ceiling),
+      title: applied.length ? `Nestled upgrades up to ${upTo}` : `Align the Nestled stack with release ${upTo}`,
+      body: prBody(applied.map((a) => a.entry), channel, pending.ceiling, stack),
     });
   }
 
@@ -1009,5 +1157,6 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     verification,
     baselineRelease: log.template.baselineRelease,
     pr,
+    ...(stack ? { stack } : {}),
   };
 }

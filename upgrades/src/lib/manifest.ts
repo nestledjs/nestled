@@ -62,6 +62,13 @@ export interface Release {
   /** nestled-template commit this release corresponds to. */
   templateCommit?: string;
   notes: UpgradeNote[];
+  /**
+   * The Nestled stack this release was tested with: package name -> exact version. A snapshot of
+   * the template's `.nestled-updates/stack.yaml` at publish time. After applying, `apply` aligns
+   * every package.json that already declares one of these packages to its version (it never adds
+   * one). Absent on releases published before the stack existed.
+   */
+  stack?: Record<string, string>;
 }
 
 export interface Manifest {
@@ -73,6 +80,27 @@ export interface Manifest {
 }
 
 export const SUPPORTED_SCHEMA_VERSION = 1;
+
+/** An exact version: `1.2.3`, optionally with a prerelease and build (`1.2.3-rc.1+abc`). No ranges. */
+const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+export function isExactVersion(version: unknown): version is string {
+  return typeof version === 'string' && EXACT_VERSION.test(version);
+}
+
+function validateStack(releaseId: string, stack: unknown): void {
+  if (stack == null) return;
+  if (typeof stack !== 'object' || Array.isArray(stack)) {
+    throw new Error(`Release ${releaseId} has a \`stack\` that is not a map of package names to versions.`);
+  }
+  for (const [name, version] of Object.entries(stack as Record<string, unknown>)) {
+    if (!isExactVersion(version)) {
+      throw new Error(
+        `Release ${releaseId} stack entry ${name}: ${JSON.stringify(version)} is not an exact version (e.g. "1.2.3").`,
+      );
+    }
+  }
+}
 
 export function parseManifest(text: string): Manifest {
   const raw = parse(text) as Partial<Manifest> | null;
@@ -98,6 +126,8 @@ export function parseManifest(text: string): Manifest {
       throw new Error(`Release ${release.id} has a non-array \`notes\`.`);
     }
     release.notes = release.notes ?? [];
+    validateStack(release.id, release.stack);
+    if (release.stack == null) delete release.stack;
   }
   return raw as Manifest;
 }
