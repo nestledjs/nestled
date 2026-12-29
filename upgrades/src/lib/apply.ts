@@ -35,7 +35,14 @@ import {
   UpgradeLog,
   writeUpgradeLog,
 } from './baseline';
-import { findRelease, formatStackChanges, planStackSync, StackPlan } from './stack';
+import {
+  findRelease,
+  formatOverrideSkips,
+  formatStackChanges,
+  planStackSync,
+  StackPlan,
+  writeStackFile,
+} from './stack';
 import { computePending, PendingResult } from './pending';
 import { resolveFeed, ResolveFeedOptions } from './feed';
 import {
@@ -90,6 +97,12 @@ export interface BlockedInfo {
    * `blocked`: adapt it by intent, then record the outcome by hand.
    */
   needsAdaptation?: boolean;
+  /**
+   * With `needsAdaptation`: the notes before this one, and the stack sync, were kept (committed,
+   * verified and recorded) rather than rolled back; they are the run's `applied`. Nothing of this
+   * note is left in the working tree.
+   */
+  keptEarlier?: boolean;
 }
 
 export interface VerificationResult {
@@ -97,6 +110,8 @@ export interface VerificationResult {
   status: number;
   output: string;
   error: string;
+  /** Set when the command was not run, with why (an optional tool that is not installed). */
+  skipped?: string;
 }
 
 /** What the run's stack sync did. */
@@ -109,6 +124,10 @@ export interface StackSyncInfo {
   skipped?: string;
   /** With `skipped`: the changes the sync would have made. */
   wouldChange?: string[];
+  /** Overrides of stack packages the sync left alone, with why (`file field key (value): reason`). */
+  overridesSkipped?: string[];
+  /** Set when `.nestled/stack.yaml` was written (or already matched) for `release`. */
+  stackFile?: string;
 }
 
 export interface ApplyRunResult {
@@ -220,17 +239,27 @@ function verifyPublishedPackage(name: string, version: string | undefined): bool
   return (result.status ?? 1) === 0 && (result.stdout ?? '').trim() !== '';
 }
 
-function packageManagerInstall(cwd: string): string[] | null {
-  if (existsSync(join(cwd, 'pnpm-lock.yaml'))) return ['pnpm', 'install'];
-  if (existsSync(join(cwd, 'yarn.lock'))) return ['yarn', 'install'];
-  if (existsSync(join(cwd, 'package-lock.json'))) return ['npm', 'install'];
+/**
+ * The install that rewrites the lockfile after `apply` changed manifests. Always explicitly
+ * non-frozen: under `CI=true` pnpm defaults to `--frozen-lockfile` (and Yarn Berry to immutable
+ * installs), which refuses exactly the lockfile update this install exists to make.
+ */
+export function packageManagerInstall(cwd: string): { command: string[]; env?: Record<string, string> } | null {
+  if (existsSync(join(cwd, 'pnpm-lock.yaml'))) return { command: ['pnpm', 'install', '--no-frozen-lockfile'] };
+  if (existsSync(join(cwd, 'yarn.lock'))) {
+    // Yarn 1 never freezes by default; Berry reads this setting. A flag would break one or the other.
+    return { command: ['yarn', 'install'], env: { YARN_ENABLE_IMMUTABLE_INSTALLS: 'false' } };
+  }
+  if (existsSync(join(cwd, 'package-lock.json'))) return { command: ['npm', 'install'] };
   return null;
 }
 
 function updateLockfile(cwd: string): { status: number; reason: string } {
-  const command = packageManagerInstall(cwd);
-  if (!command) return { status: 0, reason: 'No package manager lockfile detected.' };
-  const result = spawnSync(command[0], command.slice(1), { cwd, encoding: 'utf8' });
+  const install = packageManagerInstall(cwd);
+  if (!install) return { status: 0, reason: 'No package manager lockfile detected.' };
+  const { command } = install;
+  const env = install.env ? { ...process.env, ...install.env } : process.env;
+  const result = spawnSync(command[0], command.slice(1), { cwd, encoding: 'utf8', env });
   return {
     status: result.status ?? 1,
     reason: (result.status ?? 1) === 0 ? 'Lockfile updated.' : result.stderr || result.stdout || 'Install failed.',
@@ -329,10 +358,31 @@ function inferVerification(cwd: string): string[] {
   return commands;
 }
 
+/**
+ * Linters a note's verification may name that a project need not have installed. A command that
+ * starts with one that is not on PATH is skipped with a warning instead of failing the run: the
+ * upgrade itself is not at fault, and the project's CI still runs the check.
+ */
+const OPTIONAL_VERIFICATION_TOOLS = ['actionlint'];
+
+/** Why `command` should be skipped, or null to run it. */
+export function optionalToolMissing(cwd: string, command: string): string | null {
+  const tool = command.trim().split(/\s+/)[0];
+  if (!OPTIONAL_VERIFICATION_TOOLS.includes(tool)) return null;
+  const found = spawnSync(`command -v ${tool}`, { cwd, shell: true, encoding: 'utf8' });
+  if ((found.status ?? 1) === 0 && (found.stdout ?? '').trim() !== '') return null;
+  return `${tool} is not installed (not on PATH); skipped. Install it to run this check locally; CI still runs it.`;
+}
+
 /** Run each command in turn, stopping as soon as `stop` says so (checked after every command). */
 function runVerification(cwd: string, commands: string[], stop: () => boolean = () => false): VerificationResult[] {
   const results: VerificationResult[] = [];
   for (const command of commands) {
+    const skipped = optionalToolMissing(cwd, command);
+    if (skipped) {
+      results.push({ command, status: 0, output: '', error: '', skipped });
+      continue;
+    }
     const result = spawnSync(command, { cwd, shell: true, encoding: 'utf8' });
     results.push({ command, status: result.status ?? 1, output: result.stdout ?? '', error: result.stderr ?? '' });
     if (stop()) break;
@@ -403,14 +453,16 @@ function prBody(applied: AppliedNote[], channel: string, ceiling?: string, stack
 }
 
 /**
- * Apply every pending upgrade for this clone's channel, all-or-nothing per run:
- * notes are applied and committed one at a time onto the checked-out branch (or,
- * only when `options.branch` asks for it, a dedicated one); the first note that
- * cannot be applied cleanly, or a failing verification run, rolls the run's own
- * commits back and reports the note as needing adaptation. It stays pending in
- * the ledger: `apply` records outcomes only for notes the ledger has none for, and
- * never writes `blocked`. On every path the baseline is advanced across each
- * release whose notes are all terminal.
+ * Apply every pending upgrade for this clone's channel: notes are applied and
+ * committed one at a time onto the checked-out branch (or, only when
+ * `options.branch` asks for it, a dedicated one). The run stops at the first note
+ * that cannot be applied cleanly and reports it as needing adaptation; the notes
+ * before it, and the stack sync, are kept and verified when that note's own
+ * changes can be taken out completely, and otherwise the run's commits are rolled
+ * back. A failing verification run always rolls the whole run back. A stopped note
+ * stays pending in the ledger: `apply` records outcomes only for notes the ledger
+ * has none for, and never writes `blocked`. On every path the baseline is advanced
+ * across each release whose notes are all terminal.
  */
 export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyRunResult {
   const config: SiteConfig = readSiteConfig(projectDir);
@@ -435,6 +487,21 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     if (!release?.stack) return null;
     return { release: release.id, plan: planStackSync(projectDir, release.stack, log.stackExceptions) };
   };
+  /** What to report about a stack sync: its overrides left alone, alongside `info`. */
+  const stackInfo = (plan: StackPlan, info: StackSyncInfo): StackSyncInfo => {
+    const overridesSkipped = formatOverrideSkips(plan.overridesSkipped);
+    return overridesSkipped.length ? { ...info, overridesSkipped } : info;
+  };
+  /**
+   * Write `.nestled/stack.yaml` for a release the project is now aligned with, so the template's
+   * `check-stack` has the stack to hold the project to. Bookkeeping, like the ledger: left uncommitted.
+   */
+  const recordStackFile = (info: StackSyncInfo): StackSyncInfo => {
+    const stack = findRelease(feed.manifest, info.release)?.stack;
+    if (!stack) return info;
+    writeStackFile(projectDir, info.release, stack);
+    return { ...info, stackFile: '.nestled/stack.yaml' };
+  };
   /** Set when the stack needs changes: the run goes on, with nothing else to do, to make them. */
   let stackOnly: { release: string; plan: StackPlan } | null = null;
   if (pending.notes.length === 0) {
@@ -450,15 +517,19 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     });
     const candidate = planStackFor(log.template.baselineRelease);
     if (!candidate) return upToDate();
-    if (!candidate.plan.writes.length) return upToDate({ release: candidate.release, changed: [] });
+    if (!candidate.plan.writes.length) {
+      return upToDate(recordStackFile(stackInfo(candidate.plan, { release: candidate.release, changed: [] })));
+    }
     const skipped = stackSkipReason(projectDir, options);
     if (skipped) {
-      return upToDate({
-        release: candidate.release,
-        changed: [],
-        skipped,
-        wouldChange: formatStackChanges(candidate.plan.changes),
-      });
+      return upToDate(
+        stackInfo(candidate.plan, {
+          release: candidate.release,
+          changed: [],
+          skipped,
+          wouldChange: formatStackChanges(candidate.plan.changes),
+        }),
+      );
     }
     stackOnly = candidate;
   }
@@ -859,6 +930,61 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     const committed = commitStep(id, `Sync Nestled stack to release ${release}`, touched);
     return committed ? { ...committed, needsAdaptation: undefined } : null;
   }
+  /** Paths of `paths` in `commit`'s tree. */
+  const inTree = (commit: string, paths: string[]): Set<string> => {
+    const found = new Set<string>();
+    for (let i = 0; i < paths.length; i += 100) {
+      const chunk = paths.slice(i, i + 100);
+      git(root, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--name-only', '--full-tree', commit, '--', ...chunk])
+        .stdout.split('\0')
+        .filter(Boolean)
+        .forEach((path) => found.add(path));
+    }
+    return found;
+  };
+  /**
+   * Take out everything a note that could not go in left behind, so the notes before it can be kept:
+   * each path it touched goes back to how `head` (the commit before it) has it, in the index and the
+   * working tree. True only when that leaves no trace of the note: HEAD is still `head`, no git
+   * operation is in progress, and nothing is dirty that was not dirty when the run started. A false
+   * return means the caller rolls the whole run back instead.
+   */
+  function undoNote(touched: Set<string>, head: string): boolean {
+    if (!head || movedAway() || notRolledBack) return false;
+    if (gitOutput(root, ['rev-parse', 'HEAD']) !== head || operationsInProgress(projectDir).length) return false;
+    const paths = [...touched].filter((path) => !isBookkeeping(path));
+    try {
+      const inHead = inTree(head, paths);
+      const atStart = startCommit ? inTree(startCommit, paths) : new Set<string>();
+      const fromHead = paths.filter((path) => inHead.has(path));
+      for (let i = 0; i < fromHead.length; i += 100) {
+        const chunk = fromHead.slice(i, i + 100);
+        if (git(root, [...NO_HOOKS, '--literal-pathspecs', 'checkout', head, '--', ...chunk]).status !== 0) return false;
+      }
+      const rest = paths.filter((path) => !inHead.has(path));
+      const indexed = new Set(
+        rest.length ? git(root, ['--literal-pathspecs', 'ls-files', '-z', '--', ...rest]).stdout.split('\0') : [],
+      );
+      const staged = rest.filter((path) => indexed.has(path));
+      if (staged.length && git(root, ['--literal-pathspecs', 'rm', '--cached', '-f', '-q', '--', ...staged]).status !== 0) {
+        return false;
+      }
+      for (const path of rest) {
+        if (atStart.has(path)) {
+          // Tracked at the start but not in `head`: an earlier note deleted it, and that stays.
+          const stat = lstatSync(join(root, path), { throwIfNoEntry: false });
+          if (stat && !stat.isDirectory()) rmSync(join(root, path), { force: true });
+        } else {
+          // New since the start, from this note: back to its pre-run state (absent, or the user's ignored file).
+          changes.restore([path]);
+        }
+      }
+    } catch {
+      return false;
+    }
+    if (gitOutput(root, ['rev-parse', 'HEAD']) !== head) return false;
+    return [...dirtyPaths(root)].every((path) => dirtyAtStart.has(path) || isBookkeeping(path));
+  }
   let blocked: BlockedInfo | null = null;
   /**
    * Set to the releaseId of the first note carrying `review`. Baseline must not advance past
@@ -866,8 +992,12 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
    * would apply cleanly, are left pending rather than climbing past unreviewed work.
    */
   let reviewReleaseId: string | null = null;
+  /** The note being applied: the paths it has touched, and HEAD before it (its predecessors' commit). */
+  let current: { touched: Set<string>; head: string } | null = null;
 
   for (const note of pending.notes) {
+    const noteTouched = new Set<string>();
+    current = { touched: noteTouched, head: gitOutput(root, ['rev-parse', '--verify', '--quiet', 'HEAD']) };
     if (note.status === 'blocked') {
       blocked = { id: note.id, reason: 'Recorded as blocked; resolve it by hand, then record a terminal outcome.' };
       break;
@@ -881,7 +1011,6 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
       break;
     }
     const entry: AppliedNote = { id: note.id, title: note.title, delivery: note.delivery };
-    const noteTouched = new Set<string>();
 
     if (includesPackage(note)) {
       const plan = planPackageReleases(projectDir, note);
@@ -988,6 +1117,18 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     : [];
 
   /**
+   * A note that needs adaptation stops the run, but no longer undoes the notes before it: those
+   * applied cleanly, so they are kept, then the stack sync and verification run as usual and their
+   * outcomes are recorded. Only when the note's own changes can be taken out completely (see
+   * `undoNote`); otherwise the whole run is rolled back, as before. Set while that applies.
+   */
+  let paused: BlockedInfo | null = null;
+  if (blocked?.needsAdaptation && current && undoNote(current.touched, current.head)) {
+    paused = blocked;
+    blocked = null;
+  }
+
+  /**
    * Stack sync: align the project with the stack of the release its baseline will be at once this
    * run's outcomes are recorded (the newest release it applied, or the one it was already on). Only
    * package.json entries that already declare a stack package change; nothing is added. One commit,
@@ -995,6 +1136,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
    */
   let stackSync: { release: string; plan: StackPlan } | null = null;
   let stackAligned: string | undefined;
+  let stackAlignedPlan: StackPlan | undefined;
   if (!blocked) {
     let candidate = stackOnly;
     if (!candidate) {
@@ -1011,11 +1153,19 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
       );
       candidate = planStackFor(simulated.template.baselineRelease);
     }
-    if (candidate && !candidate.plan.writes.length) stackAligned = candidate.release;
+    if (candidate && !candidate.plan.writes.length) {
+      stackAligned = candidate.release;
+      stackAlignedPlan = candidate.plan;
+    }
     if (candidate?.plan.writes.length) {
       stackSync = candidate;
       blocked = syncStack(candidate.release, candidate.plan);
     }
+  }
+  // Stopped at the first note with nothing before it to keep: report it as before.
+  if (paused && !applied.length && !stackSync) {
+    blocked = paused;
+    paused = null;
   }
 
   if (blocked) {
@@ -1131,11 +1281,27 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   if (stackSync) {
     const changed = formatStackChanges(stackSync.plan.changes);
     stackRecord = { release: stackSync.release, syncedAt: new Date().toISOString(), changed };
-    stack = { release: stackSync.release, changed };
-  } else if (stackAligned) {
-    stack = { release: stackAligned, changed: [] };
+    stack = stackInfo(stackSync.plan, { release: stackSync.release, changed });
+  } else if (stackAligned && stackAlignedPlan) {
+    stack = stackInfo(stackAlignedPlan, { release: stackAligned, changed: [] });
   }
   persist(eligibleReleases);
+  if (stack) stack = recordStackFile(stack);
+
+  if (paused) {
+    // The notes before the one needing adaptation, and the stack sync, are committed, verified and
+    // recorded; that note is untouched and pending. No PR: the run is not finished.
+    return {
+      status: 'blocked',
+      channel,
+      branch,
+      applied: applied.map((a) => a.entry),
+      verification,
+      blocked: withRecovery({ ...paused, keptEarlier: true }),
+      baselineRelease: log.template.baselineRelease,
+      ...(stack ? { stack } : {}),
+    };
+  }
 
   let pr: PrResult | undefined;
   // `branch` is named and is not the base: checked before the run started.

@@ -11,8 +11,10 @@ import {
   isAlignableSpecifier,
   planStackSync,
   stackDrift,
+  stackFileContents,
   stackTargetRelease,
 } from './stack';
+import { parse } from 'yaml';
 
 let dir: string;
 
@@ -111,20 +113,86 @@ describe('planStackSync', () => {
     expect(plan.changes).toEqual([]);
   });
 
-  it('never touches pnpm.overrides, resolutions or overrides', () => {
-    const pkg = {
+  it('aligns bare-name overrides holding an exact version, in pnpm.overrides, overrides and resolutions', () => {
+    writePkg('package.json', {
       dependencies: { react: '^19.0.0' },
-      pnpm: { overrides: { react: '18.2.0' } },
-      resolutions: { react: '18.2.0' },
-      overrides: { react: '18.2.0' },
-    };
-    writePkg('package.json', pkg);
-    writePlan(planStackSync(dir, STACK));
+      pnpm: { overrides: { react: '18.2.0', lodash: '4.17.21' } },
+      resolutions: { 'react-dom': '18.2.0' },
+      overrides: { '@types/react': '19.0.0' },
+    });
+    const plan = planStackSync(dir, STACK);
+    writePlan(plan);
     const after = readPkg('package.json');
     expect(after.dependencies.react).toBe('19.3.0');
-    expect(after.pnpm).toEqual({ overrides: { react: '18.2.0' } });
-    expect(after.resolutions).toEqual({ react: '18.2.0' });
-    expect(after.overrides).toEqual({ react: '18.2.0' });
+    expect(after.pnpm).toEqual({ overrides: { react: '19.3.0', lodash: '4.17.21' } });
+    expect(after.resolutions).toEqual({ 'react-dom': '19.3.0' });
+    expect(after.overrides).toEqual({ '@types/react': '19.3.1' });
+    expect(plan.changes.filter((c) => c.field !== 'dependencies').map((c) => `${c.field} ${c.name}`)).toEqual([
+      'pnpm.overrides react',
+      'overrides @types/react',
+      'resolutions react-dom',
+    ]);
+    expect(plan.overridesSkipped).toEqual([]);
+  });
+
+  it('never adds an override, and leaves selectors, ranges, aliases, references and nested objects alone', () => {
+    const overrides = {
+      'foo>react': '18.2.0',
+      'react@<19': '19.0.0',
+      'react-dom': '^19.0.0',
+      mjml: 'npm:mjml-fork@5.0.0',
+      '@types/react': '$@types/react',
+      'lodash@<4.17.21': '4.17.21',
+    };
+    writePkg('package.json', { dependencies: { react: '^19.0.0' }, pnpm: { overrides }, overrides: { react: { '.': '18.2.0' } } });
+    const plan = planStackSync(dir, STACK);
+    writePlan(plan);
+    const after = readPkg('package.json');
+    expect(after.pnpm.overrides).toEqual(overrides);
+    expect(after.overrides).toEqual({ react: { '.': '18.2.0' } });
+    expect(plan.overridesSkipped.map((skip) => `${skip.name}: ${skip.reason}`)).toEqual([
+      'foo>react: the key has a selector; left alone',
+      'react@<19: the key has a selector; left alone',
+      'react-dom: the value is not an exact version; left alone',
+      'mjml: the value is not an exact version; left alone',
+      '@types/react: the value is not an exact version; left alone',
+      'react: the value is not an exact version; left alone',
+    ]);
+  });
+
+  it('reads overrides from the root package.json only', () => {
+    writePkg('package.json', { dependencies: {} });
+    writePkg('apps/web/package.json', { dependencies: { react: '19.3.0' }, pnpm: { overrides: { react: '18.2.0' } } });
+    expect(planStackSync(dir, STACK).writes).toEqual([]);
+  });
+
+  it('leaves an override alone under any exception for its package, path-scoped ones included', () => {
+    writePkg('package.json', { dependencies: {}, pnpm: { overrides: { react: '18.2.0', 'react-dom': '18.2.0', mjml: '4.0.0' } } });
+    const exceptions: Record<string, StackException> = {
+      react: { reason: 'Held everywhere.' },
+      'react-dom': { paths: ['.'], reason: 'Held at the root.' },
+      mjml: { paths: ['apps/mail'], reason: 'The mail app pins it.' },
+    };
+    const plan = planStackSync(dir, STACK, exceptions);
+    expect(plan.writes).toEqual([]);
+    expect(plan.excepted.map((e) => `${e.manifest} ${e.name}`)).toEqual([
+      'package.json pnpm.overrides react',
+      'package.json pnpm.overrides react-dom',
+    ]);
+    expect(plan.overridesSkipped.map((skip) => skip.reason)).toEqual([
+      'a stackExceptions entry covers apps/mail, and an override applies to the whole install',
+    ]);
+  });
+
+  it('aligns overrides in pnpm-workspace.yaml, keeping its comments', () => {
+    writePkg('package.json', { dependencies: {} });
+    const yaml = ['packages:', '  - apps/*', '# security floors and pins', 'overrides:', '  react: 18.2.0 # pinned', "  'foo>react': 18.2.0", ''].join('\n');
+    writeFileSync(join(dir, 'pnpm-workspace.yaml'), yaml);
+    const plan = planStackSync(dir, STACK);
+    writePlan(plan);
+    expect(readFileSync(join(dir, 'pnpm-workspace.yaml'), 'utf8')).toBe(yaml.replace('react: 18.2.0 # pinned', 'react: 19.3.0 # pinned'));
+    expect(plan.changes).toEqual([{ manifest: 'pnpm-workspace.yaml', field: 'overrides', name: 'react', from: '18.2.0', to: '19.3.0' }]);
+    expect(plan.overridesSkipped.map((skip) => skip.name)).toEqual(['foo>react']);
   });
 
   it('aligns peerDependencies too', () => {
@@ -352,5 +420,14 @@ stackExceptions:
     const text = readFileSync(join(dir, '.nestled', 'upgrade-log.yaml'), 'utf8');
     expect(text).not.toContain('stack');
     expect(readUpgradeLog(dir)).not.toHaveProperty('stack');
+  });
+});
+
+describe('stackFileContents', () => {
+  it('writes the template stack file format: schemaVersion 1 and a packages map, names quoted where YAML needs it', () => {
+    const text = stackFileContents('2026.02.0', { '@types/react': '19.3.1', react: '19.3.0' });
+    expect(text).toContain('# The Nestled stack this project is aligned with: release 2026.02.0');
+    expect(text).toContain('schemaVersion: 1\npackages:\n  "@types/react": 19.3.1\n  react: 19.3.0\n');
+    expect(parse(text)).toEqual({ schemaVersion: 1, packages: { '@types/react': '19.3.1', react: '19.3.0' } });
   });
 });

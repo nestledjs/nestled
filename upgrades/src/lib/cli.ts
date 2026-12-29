@@ -185,6 +185,19 @@ function printStackSync(stack: StackSyncInfo | undefined): void {
   } else {
     console.log(`Stack already aligned with release ${stack.release}.`);
   }
+  if (stack.overridesSkipped?.length) {
+    console.log('Overrides of stack packages left alone (align them by hand if they should follow the stack):');
+    for (const skip of stack.overridesSkipped) console.log(`  • ${skip}`);
+  }
+  if (stack.stackFile) {
+    console.log(`Wrote ${stack.stackFile} (release ${stack.release}); commit it with .nestled/upgrade-log.yaml.`);
+  }
+}
+
+function printVerificationSkips(result: ApplyRunResult): void {
+  for (const item of result.verification ?? []) {
+    if (item.skipped) console.warn(`⚠ Verification skipped: ${item.command}: ${item.skipped}`);
+  }
 }
 
 function onBranch(result: ApplyRunResult): string {
@@ -192,6 +205,7 @@ function onBranch(result: ApplyRunResult): string {
 }
 
 function reportApply(result: ApplyRunResult): number {
+  printVerificationSkips(result);
   switch (result.status) {
     case 'up-to-date':
       console.log(`Up to date on channel "${result.channel}" (baseline ${result.baselineRelease ?? 'unset'}).`);
@@ -242,7 +256,17 @@ function reportApply(result: ApplyRunResult): number {
         console.error(`Held at ${result.blocked?.id}: ${result.blocked?.reason}`);
       }
       if (result.blocked?.output) console.error(result.blocked.output);
-      if (!result.blocked?.notRolledBack) console.error("Nothing was applied; this run's commits were rolled back.");
+      if (result.blocked?.keptEarlier) {
+        console.error(`Kept ${result.applied.length} note(s) that applied cleanly, committed and verified on ${onBranch(result)}:`);
+        for (const note of result.applied) {
+          const via = note.via3way ? ' (3-way)' : note.alreadyApplied ? ' (already present)' : '';
+          console.error(`  • ${note.id} — ${note.title}${via}`);
+        }
+        printStackSync(result.stack);
+        console.error(`Nothing of ${result.blocked.id} was left in the working tree.`);
+      } else if (!result.blocked?.notRolledBack) {
+        console.error("Nothing was applied; this run's commits were rolled back.");
+      }
       if (result.blocked?.needsAdaptation) {
         console.error(
           'The note was left pending in .nestled/upgrade-log.yaml. Adapt it by intent, record its outcome ' +
@@ -288,13 +312,16 @@ Commands:
   status    Show current channel, baseline, feed, applied history, and drift from the stack
   stack     Show drift from the Nestled stack: each declared stack package whose specifier or
             lockfile-resolved version differs, and the project's stackExceptions (no changes)
-  apply     Apply pending upgrades on the current branch (all-or-nothing, verified, rollback
-            on failure), and move the baseline past every release whose notes are all terminal.
-            Then align every package.json that already declares a stack package with the stack
-            of the release the project is on (never adds one; skips stackExceptions), install,
-            commit, and verify. Never switches branches unless --branch is given, never
-            overwrites an outcome already in .nestled/upgrade-log.yaml, and never records a note
-            as blocked: a note that cannot go in is reported as needing adaptation and left pending.
+  apply     Apply pending upgrades on the current branch, one commit per note, and move the
+            baseline past every release whose notes are all terminal. Then align every
+            package.json that already declares a stack package, and any root override of one
+            that holds an exact version, with the stack of the release the project is on (never
+            adds one; skips stackExceptions), install, commit, verify, and write that stack to
+            .nestled/stack.yaml. Stops at the first note that cannot go in, reports it as needing
+            adaptation and leaves it pending, keeping the notes before it and the stack sync;
+            failed verification rolls the whole run back. Never switches branches unless
+            --branch is given, never overwrites an outcome already in .nestled/upgrade-log.yaml,
+            and never records a note as blocked.
   help      Show this help
 
 Options:

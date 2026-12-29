@@ -1,6 +1,6 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
-import { parse } from 'yaml';
+import { isMap, isScalar, parse, parseDocument, stringify } from 'yaml';
 import { compareReleaseId, Manifest, Release } from './manifest';
 import { StackException, UpgradeLog } from './baseline';
 import { computePending } from './pending';
@@ -110,9 +110,13 @@ function detectIndent(text: string): string | number {
   return match[0].includes('\t') ? '\t' : match[0].length;
 }
 
+/** The root-level override maps stack sync aligns, by where they live. */
+export const STACK_OVERRIDE_FIELDS = ['pnpm.overrides', 'overrides', 'resolutions'] as const;
+export type StackOverrideField = (typeof STACK_OVERRIDE_FIELDS)[number];
+
 export interface StackChange {
   manifest: string;
-  field: StackDepField;
+  field: StackDepField | StackOverrideField;
   name: string;
   from: string;
   to: string;
@@ -126,11 +130,146 @@ export interface StackSkip {
 }
 
 export interface StackPlan {
-  /** Absolute paths of the package.json files to rewrite, with their new contents. */
+  /** Absolute paths of the files to rewrite (package.json, pnpm-workspace.yaml), with their new contents. */
   writes: { path: string; contents: string }[];
   changes: StackChange[];
   /** Entries left alone because an exception covers them. */
   excepted: StackSkip[];
+  /**
+   * Overrides of a stack package left alone because aligning them is not clearly safe: a value that
+   * is not an exact version (a range, an `npm:` alias, a `$` reference, a nested object), or a key
+   * with a selector (`foo>react`, `react@<19`, a yarn glob path). `name` is the override's key.
+   */
+  overridesSkipped: StackSkip[];
+}
+
+/** An exact version: 1.2.3, with an optional prerelease and build. */
+const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/** A package name with nothing else: `react`, `@types/react`; no `>`, `@range` or `/`-path selector. */
+const BARE_NAME = /^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i;
+
+/** The name a selector override key applies to, for reporting: `foo>react` -> `react`, `react@<19` -> `react`. */
+function overrideTarget(key: string): string {
+  const last = key.split('>').pop() ?? key;
+  const unglobbed = last.replace(/^(?:\*\*\/)+/, '');
+  const at = unglobbed.indexOf('@', 1);
+  return at > 0 ? unglobbed.slice(0, at) : unglobbed;
+}
+
+type OverrideDecision =
+  | { kind: 'ignore' }
+  | { kind: 'align'; to: string }
+  | { kind: 'aligned' }
+  | { kind: 'excepted'; reason: string }
+  | { kind: 'skip'; reason: string };
+
+/**
+ * What to do with one override entry. Only a bare-name key for a stack package whose value is an exact
+ * version is ever changed. An override applies to the whole install, whichever package.json pulls the
+ * package in, so any exception for the package leaves it alone, a path-scoped one included.
+ */
+function decideOverride(
+  key: string,
+  value: unknown,
+  stack: Stack,
+  exceptions: Record<string, StackException> | undefined,
+): OverrideDecision {
+  const bare = BARE_NAME.test(key);
+  const name = bare ? key : overrideTarget(key);
+  const target = stack[name];
+  if (target == null) return { kind: 'ignore' };
+  if (!bare) return { kind: 'skip', reason: 'the key has a selector; left alone' };
+  const exception = exceptions?.[name];
+  if (exception && typeof exception === 'object') {
+    const scoped = Array.isArray(exception.paths) && exception.paths.length > 0;
+    const coversRoot = !scoped || exceptionFor(exceptions, name, 'package.json');
+    return coversRoot
+      ? { kind: 'excepted', reason: exception.reason ?? '' }
+      : { kind: 'skip', reason: `a stackExceptions entry covers ${exception.paths?.join(', ')}, and an override applies to the whole install` };
+  }
+  if (typeof value !== 'string' || !EXACT_VERSION.test(value.trim())) {
+    return { kind: 'skip', reason: 'the value is not an exact version; left alone' };
+  }
+  return value.trim() === target ? { kind: 'aligned' } : { kind: 'align', to: target };
+}
+
+/** Align the override map `overrides` (in place), recording what changed or was left alone. */
+function alignOverrides(
+  overrides: JsonObject,
+  field: StackOverrideField,
+  manifest: string,
+  stack: Stack,
+  exceptions: Record<string, StackException> | undefined,
+  plan: StackPlan,
+): boolean {
+  let changed = false;
+  for (const [key, value] of Object.entries(overrides)) {
+    const decision = decideOverride(key, value, stack, exceptions);
+    const specifier = typeof value === 'string' ? value : JSON.stringify(value);
+    if (decision.kind === 'align') {
+      overrides[key] = decision.to;
+      plan.changes.push({ manifest, field, name: key, from: specifier, to: decision.to });
+      changed = true;
+    } else if (decision.kind === 'excepted') {
+      plan.excepted.push({ manifest: `${manifest} ${field}`, name: key, specifier, reason: decision.reason });
+    } else if (decision.kind === 'skip') {
+      plan.overridesSkipped.push({ manifest: `${manifest} ${field}`, name: key, specifier, reason: decision.reason });
+    }
+  }
+  return changed;
+}
+
+/** The root package.json's override maps, by field. */
+function rootOverrideMaps(pkg: JsonObject): [StackOverrideField, JsonObject][] {
+  const maps: [StackOverrideField, JsonObject | undefined][] = [
+    ['pnpm.overrides', asObject(asObject(pkg.pnpm)?.overrides)],
+    ['overrides', asObject(pkg.overrides)],
+    ['resolutions', asObject(pkg.resolutions)],
+  ];
+  return maps.filter((entry): entry is [StackOverrideField, JsonObject] => entry[1] != null);
+}
+
+/**
+ * `overrides:` in pnpm-workspace.yaml (pnpm 10 reads them there as well as from package.json),
+ * edited through the YAML document so comments and layout survive.
+ */
+function planWorkspaceOverrides(
+  projectDir: string,
+  stack: Stack,
+  exceptions: Record<string, StackException> | undefined,
+  plan: StackPlan,
+): void {
+  const file = 'pnpm-workspace.yaml';
+  const absolute = join(projectDir, file);
+  if (!existsSync(absolute) || lstatSync(absolute).isSymbolicLink()) return;
+  let doc;
+  try {
+    doc = parseDocument(readFileSync(absolute, 'utf8'));
+  } catch {
+    return;
+  }
+  if (doc.errors.length) return;
+  const overrides = doc.get('overrides', true);
+  if (!isMap(overrides)) return;
+  let changed = false;
+  for (const pair of overrides.items) {
+    const key = isScalar(pair.key) ? String(pair.key.value) : undefined;
+    if (key == null) continue;
+    const value = isScalar(pair.value) ? pair.value.value : pair.value;
+    const decision = decideOverride(key, value, stack, exceptions);
+    const specifier = typeof value === 'string' ? value : String(value);
+    if (decision.kind === 'align' && isScalar(pair.value)) {
+      pair.value.value = decision.to;
+      plan.changes.push({ manifest: file, field: 'overrides', name: key, from: specifier, to: decision.to });
+      changed = true;
+    } else if (decision.kind === 'excepted') {
+      plan.excepted.push({ manifest: `${file} overrides`, name: key, specifier, reason: decision.reason });
+    } else if (decision.kind === 'skip') {
+      plan.overridesSkipped.push({ manifest: `${file} overrides`, name: key, specifier, reason: decision.reason });
+    }
+  }
+  if (changed) plan.writes.push({ path: absolute, contents: doc.toString() });
 }
 
 /** Work out what aligning the project with `stack` would write, without writing anything. */
@@ -139,7 +278,7 @@ export function planStackSync(
   stack: Stack,
   exceptions?: Record<string, StackException>,
 ): StackPlan {
-  const plan: StackPlan = { writes: [], changes: [], excepted: [] };
+  const plan: StackPlan = { writes: [], changes: [], excepted: [], overridesSkipped: [] };
   for (const manifest of findStackManifests(projectDir)) {
     const absolute = join(projectDir, manifest);
     const text = readFileSync(absolute, 'utf8');
@@ -164,12 +303,54 @@ export function planStackSync(
         changed = true;
       }
     }
+    // Overrides are read from the root manifest only; an override of a stack package that still names
+    // the old version would hold every install of it there, whatever the dependency fields say.
+    if (manifest === 'package.json') {
+      for (const [field, overrides] of rootOverrideMaps(pkg)) {
+        if (alignOverrides(overrides, field, manifest, stack, exceptions, plan)) changed = true;
+      }
+    }
     if (changed) {
       const trailing = text.endsWith('\n') ? '\n' : '';
       plan.writes.push({ path: absolute, contents: `${JSON.stringify(pkg, null, detectIndent(text))}${trailing}` });
     }
   }
+  planWorkspaceOverrides(projectDir, stack, exceptions, plan);
   return plan;
+}
+
+/** `key (value): reason` for each override stack sync left alone, for reports. */
+export function formatOverrideSkips(skips: StackSkip[]): string[] {
+  return skips.map((skip) => `${skip.manifest} ${skip.name} (${skip.specifier}): ${skip.reason}`);
+}
+
+/** Where `apply` writes the stack a project is aligned with; read by the template's check-stack. */
+export const STACK_FILE = '.nestled/stack.yaml';
+
+/**
+ * The contents of `.nestled/stack.yaml` for `release`: the same format as the template's
+ * `.nestled-updates/stack.yaml` (`schemaVersion: 1` and a `packages` map of exact versions), so the
+ * template's `check-stack` can hold the project to it.
+ */
+export function stackFileContents(release: string, stack: Stack): string {
+  const header = [
+    `# The Nestled stack this project is aligned with: release ${release} of the upgrade feed.`,
+    '# Written by `npx @nestledjs/upgrades apply`; do not edit by hand, it is rewritten on every apply.',
+    '# To keep a package at another version, add a stackExceptions entry, with a reason, to',
+    '# .nestled/upgrade-log.yaml.',
+  ];
+  return `${header.join('\n')}\n${stringify({ schemaVersion: 1, packages: { ...stack } })}`;
+}
+
+/** Write `.nestled/stack.yaml` for `release`, unless it already says exactly that. Returns whether it wrote. */
+export function writeStackFile(projectDir: string, release: string, stack: Stack): boolean {
+  const file = join(projectDir, STACK_FILE);
+  const contents = stackFileContents(release, stack);
+  if (existsSync(file) && lstatSync(file).isSymbolicLink()) return false;
+  if (existsSync(file) && readFileSync(file, 'utf8') === contents) return false;
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, contents, 'utf8');
+  return true;
 }
 
 /** `name@old→new`, one per distinct change, in the order first seen. */
