@@ -39,7 +39,10 @@ import {
   findRelease,
   formatOverrideSkips,
   formatStackChanges,
+  formatStackHolds,
   planStackSync,
+  Stack,
+  STACK_FILE,
   StackPlan,
   writeStackFile,
 } from './stack';
@@ -126,6 +129,11 @@ export interface StackSyncInfo {
   wouldChange?: string[];
   /** Overrides of stack packages the sync left alone, with why (`file field key (value): reason`). */
   overridesSkipped?: string[];
+  /**
+   * Packages kept at the project's version instead of moved down to `release`'s, because a later
+   * release on the channel raises them (`name kept at x, not moved down to y ...`).
+   */
+  held?: string[];
   /** Set when `.nestled/stack.yaml` was written (or already matched) for `release`. */
   stackFile?: string;
 }
@@ -424,6 +432,13 @@ function stackSkipReason(projectDir: string, options: ApplyOptions): string | nu
   return null;
 }
 
+/** The trailer lines `.nestled/config.yaml` asks every tool-made commit to carry. */
+export function commitTrailersFrom(config: SiteConfig): string[] {
+  const raw = config.commitTrailers;
+  const list = typeof raw === 'string' ? [raw] : Array.isArray(raw) ? raw : [];
+  return list.filter((line): line is string => typeof line === 'string').map((line) => line.trim()).filter(Boolean);
+}
+
 function prBody(applied: AppliedNote[], channel: string, ceiling?: string, stack?: StackSyncInfo): string {
   const clean = applied.filter((note) => !note.review);
   const needsReview = applied.filter((note) => note.review);
@@ -462,7 +477,8 @@ function prBody(applied: AppliedNote[], channel: string, ceiling?: string, stack
  * back. A failing verification run always rolls the whole run back. A stopped note
  * stays pending in the ledger: `apply` records outcomes only for notes the ledger
  * has none for, and never writes `blocked`. On every path the baseline is advanced
- * across each release whose notes are all terminal.
+ * across each release whose notes are all terminal, except where the run is rolled back: a rollback
+ * puts `.nestled/upgrade-log.yaml` and `.nestled/stack.yaml` back exactly as they were.
  */
 export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyRunResult {
   const config: SiteConfig = readSiteConfig(projectDir);
@@ -481,44 +497,76 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   const advance = () => {
     if (pending.ceiling) advanceBaseline(log, releasesForBaseline(feed.manifest, pending));
   };
+  /**
+   * The newest release after `releaseId`, up to the channel's ceiling, that carries a stack: where the
+   * project is headed. When this run stops short of it (a note needing adaptation or review), a
+   * package that release raises is not moved down on the way.
+   */
+  const aheadOf = (releaseId: string): { release: string; stack: Stack } | undefined => {
+    if (!pending.ceiling) return undefined;
+    const later = feed.manifest.releases
+      .filter((r) => r.stack && compareReleaseId(r.id, releaseId) > 0 && compareReleaseId(r.id, pending.ceiling ?? '') <= 0)
+      .sort((a, b) => compareReleaseId(b.id, a.id))[0];
+    return later?.stack ? { release: later.id, stack: later.stack } : undefined;
+  };
   /** The stack sync for the release the project ends on, when that release carries a stack. */
   const planStackFor = (releaseId: string | undefined): { release: string; plan: StackPlan } | null => {
     const release = findRelease(feed.manifest, releaseId);
     if (!release?.stack) return null;
-    return { release: release.id, plan: planStackSync(projectDir, release.stack, log.stackExceptions) };
+    const plan = planStackSync(projectDir, release.stack, log.stackExceptions, { ahead: aheadOf(release.id) });
+    return { release: release.id, plan };
   };
-  /** What to report about a stack sync: its overrides left alone, alongside `info`. */
+  /** What to report about a stack sync: its overrides left alone and packages held, alongside `info`. */
   const stackInfo = (plan: StackPlan, info: StackSyncInfo): StackSyncInfo => {
     const overridesSkipped = formatOverrideSkips(plan.overridesSkipped);
-    return overridesSkipped.length ? { ...info, overridesSkipped } : info;
+    const held = formatStackHolds(plan.held, info.release);
+    return {
+      ...info,
+      ...(overridesSkipped.length ? { overridesSkipped } : {}),
+      ...(held.length ? { held } : {}),
+    };
   };
   /**
-   * Write `.nestled/stack.yaml` for a release the project is now aligned with, so the template's
+   * Write `.nestled/stack.yaml` for the stack the project is aligned with, so the template's
    * `check-stack` has the stack to hold the project to. Bookkeeping, like the ledger: left uncommitted.
    */
-  const recordStackFile = (info: StackSyncInfo): StackSyncInfo => {
-    const stack = findRelease(feed.manifest, info.release)?.stack;
-    if (!stack) return info;
-    writeStackFile(projectDir, info.release, stack);
-    return { ...info, stackFile: '.nestled/stack.yaml' };
+  const recordStackFile = (target: { release: string; plan: StackPlan }, info: StackSyncInfo): StackSyncInfo => {
+    writeStackFile(projectDir, target.release, target.plan.stack, target.plan.held);
+    return { ...info, stackFile: STACK_FILE };
+  };
+  /**
+   * The `stack:` record for a project now aligned with `release`: a sync that changed something is
+   * always recorded; one that changed nothing is recorded only when the ledger names another release,
+   * so the record never goes stale while an unchanged one keeps the changes that release made.
+   */
+  const stackRecordFor = (current: StackRecord | undefined, release: string, changed: string[]): StackRecord | undefined => {
+    if (!changed.length && current?.release && compareReleaseId(current.release, release) === 0) return undefined;
+    return { release, syncedAt: new Date().toISOString(), changed };
   };
   /** Set when the stack needs changes: the run goes on, with nothing else to do, to make them. */
   let stackOnly: { release: string; plan: StackPlan } | null = null;
   if (pending.notes.length === 0) {
-    const previousBaseline = log.template.baselineRelease;
+    const before = structuredClone(log.template);
     advance();
-    if (log.template.baselineRelease !== previousBaseline) writeUpgradeLog(projectDir, log);
-    const upToDate = (stack?: StackSyncInfo): ApplyRunResult => ({
-      status: 'up-to-date',
-      channel,
-      applied: [],
-      baselineRelease: log.template.baselineRelease,
-      ...(stack ? { stack } : {}),
-    });
+    const upToDate = (stack?: StackSyncInfo): ApplyRunResult => {
+      if (JSON.stringify(log.template) !== JSON.stringify(before)) writeUpgradeLog(projectDir, log);
+      return {
+        status: 'up-to-date',
+        channel,
+        applied: [],
+        baselineRelease: log.template.baselineRelease,
+        ...(stack ? { stack } : {}),
+      };
+    };
     const candidate = planStackFor(log.template.baselineRelease);
     if (!candidate) return upToDate();
     if (!candidate.plan.writes.length) {
-      return upToDate(recordStackFile(stackInfo(candidate.plan, { release: candidate.release, changed: [] })));
+      const record = stackRecordFor(log.stack, candidate.release, []);
+      if (record) {
+        log.stack = record;
+        writeUpgradeLog(projectDir, log);
+      }
+      return upToDate(recordStackFile(candidate, stackInfo(candidate.plan, { release: candidate.release, changed: [] })));
     }
     const skipped = stackSkipReason(projectDir, options);
     if (skipped) {
@@ -531,6 +579,9 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
         }),
       );
     }
+    // The sync runs below, guarded like any run. Nothing is written yet: the baseline moves (with the
+    // stack record) only once it has succeeded, so a rollback leaves the ledger exactly as it was.
+    log.template = before;
     stackOnly = candidate;
   }
 
@@ -653,11 +704,6 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   const movedAway = () => headRef() !== runRef;
   /** Set when the rollback found history it can't attribute to the run, and so left everything alone. */
   let notRolledBack: string | undefined;
-  /**
-   * Whether the ledger on disk is still the one this run read and may rewrite: HEAD is on the run's
-   * branch, and no rollback was refused (a refused rollback leaves the tree, ledger included, as is).
-   */
-  const ledgerIsOurs = () => !movedAway() && !notRolledBack;
   /** Outcomes this run decided on, recorded only where the ledger has none when it is written. */
   const runOutcomes = new Map<string, Outcome>();
   /** The stack sync to record; set only once the run has succeeded. */
@@ -668,7 +714,7 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
    * are kept. Only notes with no outcome there get the run's; the baseline then advances across
    * every release that the resulting ledger shows complete.
    */
-  const persist = (releases = pending.ceiling ? releasesForBaseline(feed.manifest, pending) : []) => {
+  const persist = (releases: ReturnType<typeof releasesForBaseline>) => {
     // A step that deleted the ledger must not cost it its channel, feed and outcomes: fall back to the
     // ledger as the run read it.
     const current = existsSync(logPathFor(projectDir)) ? readUpgradeLog(projectDir) : log;
@@ -710,6 +756,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     .stdout.split('\0')
     .filter(Boolean);
   const bookkeepingAtStart = snapshotFiles(root, [
+    // Named even when absent, so a rollback removes one the run created (the stack file is written
+    // before verification, for check-stack to read).
+    `${prefix}.nestled/upgrade-log.yaml`,
+    `${prefix}${STACK_FILE}`,
     ...bookkeepingDirs.flatMap((dir) => listFiles(root, dir) ?? []),
     ...trackedBookkeeping,
     ...indexedBookkeeping,
@@ -877,7 +927,9 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
    * hooks), and remember the commit so finalization can check it survived. Returns why the step was
    * held, or null.
    */
-  const commitStep = (id: string, message: string, touched: Set<string>): BlockedInfo | null => {
+  const trailers = commitTrailersFrom(config);
+  const commitStep = (id: string, subject: string, touched: Set<string>): BlockedInfo | null => {
+    const message = trailers.length ? `${subject}\n\n${trailers.join('\n')}` : subject;
     // HEAD's reflog before the commit: a post-commit hook can move HEAD again before `commitPaths`
     // returns, so the step's own commit is found in the entries the commit step added.
     const reflogBefore = reflogLength();
@@ -1145,8 +1197,8 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
    * then the same verification as the notes; a failure rolls back the whole run, like any step.
    */
   let stackSync: { release: string; plan: StackPlan } | null = null;
-  let stackAligned: string | undefined;
-  let stackAlignedPlan: StackPlan | undefined;
+  /** Set when the release the run ends on carries a stack the project already matches. */
+  let stackAlignedCandidate: { release: string; plan: StackPlan } | null = null;
   if (!blocked) {
     let candidate = stackOnly;
     if (!candidate) {
@@ -1163,29 +1215,28 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
       );
       candidate = planStackFor(simulated.template.baselineRelease);
     }
-    if (candidate && !candidate.plan.writes.length) {
-      stackAligned = candidate.release;
-      stackAlignedPlan = candidate.plan;
-    }
+    if (candidate && !candidate.plan.writes.length) stackAlignedCandidate = candidate;
     if (candidate?.plan.writes.length) {
       stackSync = candidate;
       blocked = syncStack(candidate.release, candidate.plan);
     }
   }
-  // Stopped at the first note with nothing before it to keep: report it as before.
-  if (paused && !applied.length && !stackSync) {
+  // Stopped at the first note with nothing before it to keep: report it as before. The run then made
+  // nothing (the note is already taken out), so, as when a note is recorded as blocked, the baseline
+  // still moves across the releases before it that the ledger already shows complete.
+  const madeNothing = !!paused && !applied.length && !stackSync;
+  if (madeNothing) {
     blocked = paused;
     paused = null;
   }
 
   if (blocked) {
+    // The rollback puts the ledger and the stack file back exactly as they were: no outcome, baseline,
+    // lastReviewedCommit or stack record from this run survives it. Never recorded as `blocked`: whether
+    // the note can go in is the operator's call. It stays pending (or keeps whatever outcome the
+    // operator already gave it) and is reported as needing adaptation.
     rollback();
-    // Never recorded as `blocked`: whether the note can go in is the operator's call. It stays pending
-    // (or keeps whatever outcome the operator already gave it) and is reported as needing adaptation.
-    // A ledger on a branch a step switched to is that branch's, and is left alone.
-    if (ledgerIsOurs()) {
-      persist();
-    }
+    if (madeNothing && !notRolledBack && !movedAway()) persist(eligibleReleases);
     return {
       status: 'blocked',
       channel,
@@ -1205,16 +1256,19 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     options.verification ?? (noteVerification.length ? noteVerification : config.verification ?? inferVerification(projectDir));
   // Where the applied notes left HEAD: finalization requires verification to have kept that history.
   const appliedHead = gitOutput(root, ['rev-parse', 'HEAD']);
+  // Write `.nestled/stack.yaml` for the stack the project is now aligned with before verifying: a
+  // verification that runs the template's check-stack reads it, and against the previous release's
+  // stack would see this run's own sync as drift. A rollback puts the previous file back.
+  const stackTarget = stackSync ?? stackAlignedCandidate;
+  if (stackTarget) writeStackFile(projectDir, stackTarget.release, stackTarget.plan.stack, stackTarget.plan.held);
   const guardedVerification =
     applied.length || stackSync ? guarded(() => runVerification(projectDir, commands, movedAway)) : null;
   const verification = guardedVerification?.result ?? [];
   const failed = verification.find((item) => item.status !== 0);
   if (failed) {
+    // The run's notes were rolled back, the ledger and stack file with them; the notes stay pending
+    // rather than being recorded as `blocked`.
     rollback();
-    // The run's notes were rolled back; they stay pending rather than being recorded as `blocked`.
-    if (ledgerIsOurs()) {
-      persist();
-    }
     return {
       status: 'verification-failed',
       channel,
@@ -1266,9 +1320,6 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
   }
   if (verificationBlock) {
     rollback();
-    if (ledgerIsOurs()) {
-      persist();
-    }
     return {
       status: 'blocked',
       channel,
@@ -1288,15 +1339,13 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     runOutcomes.set(note.id, outcome);
   }
   let stack: StackSyncInfo | undefined;
-  if (stackSync) {
-    const changed = formatStackChanges(stackSync.plan.changes);
-    stackRecord = { release: stackSync.release, syncedAt: new Date().toISOString(), changed };
-    stack = stackInfo(stackSync.plan, { release: stackSync.release, changed });
-  } else if (stackAligned && stackAlignedPlan) {
-    stack = stackInfo(stackAlignedPlan, { release: stackAligned, changed: [] });
+  if (stackTarget) {
+    const changed = formatStackChanges(stackTarget.plan.changes);
+    // Always the release the project is now aligned with, even when nothing moved.
+    stackRecord = stackRecordFor(log.stack, stackTarget.release, changed);
+    stack = { ...stackInfo(stackTarget.plan, { release: stackTarget.release, changed }), stackFile: STACK_FILE };
   }
   persist(eligibleReleases);
-  if (stack) stack = recordStackFile(stack);
 
   if (paused) {
     // The notes before the one needing adaptation, and the stack sync, are committed, verified and

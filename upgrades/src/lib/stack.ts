@@ -18,8 +18,29 @@ export type Stack = Record<string, string>;
 export const STACK_DEP_FIELDS = ['dependencies', 'devDependencies', 'peerDependencies'] as const;
 export type StackDepField = (typeof STACK_DEP_FIELDS)[number];
 
-/** Directories whose immediate children may hold a package.json of their own. */
-const WORKSPACE_DIRS = ['apps', 'libs', 'packages'];
+/**
+ * Directories searched, at any depth, for package.json files: the same set the template's
+ * `scripts/check-stack.ts` checks, so sync aligns every manifest the check holds to the stack.
+ */
+const WORKSPACE_DIRS = ['apps', 'libs', 'packages', 'tools'];
+
+/**
+ * Directories never searched: dependency installs, build output (a framework build can write a
+ * package.json of its own) and caches. Hidden directories are skipped too. Matches check-stack.
+ */
+const SKIPPED_DIRS = new Set(['node_modules', 'dist', 'build', 'coverage', 'tmp', '.nx', '.cache']);
+
+/** Packages Expo manages (`npx expo install`); never part of the stack, so never aligned. Matches check-stack. */
+export function isExpoManaged(name: string): boolean {
+  return (
+    name === 'expo' ||
+    name.startsWith('expo-') ||
+    name === 'react-native' ||
+    name.startsWith('react-native-') ||
+    name.startsWith('@expo/') ||
+    name === 'babel-preset-expo'
+  );
+}
 
 /**
  * Specifiers that do not name a registry version, and so are never rewritten: workspace and local
@@ -41,6 +62,11 @@ function normalizeDir(path: string): string {
   return cleaned === '' ? '.' : cleaned;
 }
 
+/** An exception path as a folder: `apps/mobile/**`, `apps/mobile/` and `./apps/mobile` all mean `apps/mobile`. */
+function exceptionFolder(path: string): string {
+  return normalizeDir(toPosix(path).trim().replace(/(?:\/\*\*)+\/*$/, ''));
+}
+
 /** Whether a directory between `cwd` and `path` is a symlink (`path` itself is not checked). */
 function throughLink(cwd: string, path: string): boolean {
   const expected = resolve(realpathSync(cwd), relative(cwd, dirname(path)));
@@ -48,19 +74,34 @@ function throughLink(cwd: string, path: string): boolean {
 }
 
 /**
- * The package.json files stack sync covers, relative to the project (forward slashes): the root,
- * and `apps/*`, `libs/*`, `packages/*` one level down. Symlinked files and directories are skipped:
- * writing through one would change a file outside the project.
+ * The package.json files stack sync covers, relative to the project (forward slashes): the root, and
+ * every package.json at any depth under `apps/`, `libs/`, `packages/` and `tools/`, skipping
+ * `node_modules`, build output, caches and hidden directories (the same discovery as the template's
+ * check-stack). Symlinked files and directories are skipped: writing through one would change a file
+ * outside the project.
  */
 export function findStackManifests(projectDir: string): string[] {
   const candidates = ['package.json'];
+  const walk = (dir: string): void => {
+    let entries;
+    try {
+      entries = readdirSync(join(projectDir, dir), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isDirectory()) {
+        if (SKIPPED_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
+        walk(`${dir}/${entry.name}`);
+      } else if (entry.isFile() && entry.name === 'package.json') {
+        candidates.push(`${dir}/${entry.name}`);
+      }
+    }
+  };
   for (const dir of WORKSPACE_DIRS) {
     const absolute = join(projectDir, dir);
     if (!existsSync(absolute) || !lstatSync(absolute).isDirectory()) continue;
-    for (const entry of readdirSync(absolute, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isDirectory() || entry.name === 'node_modules') continue;
-      candidates.push(`${dir}/${entry.name}/package.json`);
-    }
+    walk(dir);
   }
   return candidates.filter((rel) => {
     const absolute = join(projectDir, rel);
@@ -68,6 +109,13 @@ export function findStackManifests(projectDir: string): string[] {
     if (lstatSync(absolute).isSymbolicLink()) return false;
     return !throughLink(projectDir, absolute);
   });
+}
+
+/** An exception's folders; a missing, null or empty `paths:` (none) means the whole project. */
+function exceptionPaths(exception: StackException): string[] {
+  return Array.isArray(exception.paths)
+    ? exception.paths.filter((p): p is string => typeof p === 'string' && p.trim() !== '')
+    : [];
 }
 
 /** The exception covering `name` in the package.json at `manifest` (project-relative), if any. */
@@ -78,11 +126,11 @@ export function exceptionFor(
 ): StackException | undefined {
   const exception = exceptions?.[name];
   if (!exception || typeof exception !== 'object') return undefined;
-  const paths = Array.isArray(exception.paths) ? exception.paths.filter((p) => typeof p === 'string') : [];
+  const paths = exceptionPaths(exception);
   if (paths.length === 0) return exception;
   const dir = normalizeDir(dirname(manifest));
   const covered = paths.some((path) => {
-    const scope = normalizeDir(path);
+    const scope = exceptionFolder(path);
     return scope === '.' || dir === scope || dir.startsWith(`${scope}/`);
   });
   return covered ? exception : undefined;
@@ -141,6 +189,13 @@ export interface StackPlan {
    * with a selector (`foo>react`, `react@<19`, a yarn glob path). `name` is the override's key.
    */
   overridesSkipped: StackSkip[];
+  /** Packages not moved down, because a later release in the window raises them (see `StackHold`). */
+  held: StackHold[];
+  /**
+   * The stack the plan aligns the project with: the release's, with each held package at its held
+   * version. This is what `.nestled/stack.yaml` records, so check-stack agrees with the manifests.
+   */
+  stack: Stack;
 }
 
 /** An exact version: 1.2.3, with an optional prerelease and build. */
@@ -182,11 +237,11 @@ function decideOverride(
   if (!bare) return { kind: 'skip', reason: 'the key has a selector; left alone' };
   const exception = exceptions?.[name];
   if (exception && typeof exception === 'object') {
-    const scoped = Array.isArray(exception.paths) && exception.paths.length > 0;
+    const scoped = exceptionPaths(exception).length > 0;
     const coversRoot = !scoped || exceptionFor(exceptions, name, 'package.json');
     return coversRoot
       ? { kind: 'excepted', reason: exception.reason ?? '' }
-      : { kind: 'skip', reason: `a stackExceptions entry covers ${exception.paths?.join(', ')}, and an override applies to the whole install` };
+      : { kind: 'skip', reason: `a stackExceptions entry covers ${exceptionPaths(exception).join(', ')}, and an override applies to the whole install` };
   }
   if (typeof value !== 'string' || !EXACT_VERSION.test(value.trim())) {
     return { kind: 'skip', reason: 'the value is not an exact version; left alone' };
@@ -278,42 +333,122 @@ function readWorkspaceYaml(absolute: string): ReturnType<typeof parseDocument> |
   }
 }
 
+/**
+ * A library published from the project (not `private`, with a `publishConfig`) states the ranges it
+ * supports in `dependencies` and `peerDependencies`, so only its devDependencies are aligned, as the
+ * template's check-stack checks only those.
+ */
+function isPublished(pkg: JsonObject): boolean {
+  return pkg.private !== true && pkg.publishConfig !== undefined;
+}
+
+/** The dependency fields of `pkg` that are held to the stack. */
+function stackFieldsOf(pkg: JsonObject): readonly StackDepField[] {
+  return isPublished(pkg) ? ['devDependencies'] : STACK_DEP_FIELDS;
+}
+
+/** The version a plain specifier names: `1.2.3`, `^1.2.3`, `~1.2.3`, `=1.2.3`; undefined for any other range. */
+export function specifierVersion(specifier: unknown): string | undefined {
+  if (typeof specifier !== 'string') return undefined;
+  const match = /^\s*(?:[\^~]|=)?\s*v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?\s*$/.exec(specifier);
+  return match?.[1];
+}
+
+/** Semver precedence of two exact versions (build metadata ignored): -1, 0 or 1. */
+export function compareVersions(a: string, b: string): number {
+  const split = (version: string) => {
+    const [core, ...pre] = version.split('+')[0].split('-');
+    return { core: core.split('.').map(Number), pre: pre.length ? pre.join('-').split('.') : [] };
+  };
+  const x = split(a);
+  const y = split(b);
+  for (let i = 0; i < 3; i++) {
+    if ((x.core[i] ?? 0) !== (y.core[i] ?? 0)) return (x.core[i] ?? 0) < (y.core[i] ?? 0) ? -1 : 1;
+  }
+  if (!x.pre.length || !y.pre.length) return x.pre.length === y.pre.length ? 0 : x.pre.length ? -1 : 1;
+  for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+    const p = x.pre[i];
+    const q = y.pre[i];
+    if (p === undefined || q === undefined) return p === undefined ? -1 : 1;
+    if (p === q) continue;
+    const pn = /^\d+$/.test(p);
+    const qn = /^\d+$/.test(q);
+    if (pn && qn) return Number(p) < Number(q) ? -1 : 1;
+    if (pn !== qn) return pn ? -1 : 1;
+    return p < q ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * A stack package not moved down to the release's version, because the project is already past it and
+ * a later release in the same run's window raises it anyway: aligning would downgrade it now only for
+ * the next run to raise it again.
+ */
+export interface StackHold {
+  name: string;
+  /** The version the project is aligned to instead (its own, at most the later release's). */
+  version: string;
+  /** The version the release's stack lists. */
+  stackVersion: string;
+  /** The later release that raises it, and to what. */
+  raisedBy: { release: string; version: string };
+}
+
+export interface StackPlanOptions {
+  /**
+   * The newest release past the one being aligned with, up to the channel's ceiling, that carries a
+   * stack: where the project is headed. A package it raises is never moved down meanwhile.
+   */
+  ahead?: { release: string; stack: Stack };
+}
+
 /** Work out what aligning the project with `stack` would write, without writing anything. */
 export function planStackSync(
   projectDir: string,
   stack: Stack,
   exceptions?: Record<string, StackException>,
+  options: StackPlanOptions = {},
 ): StackPlan {
-  const plan: StackPlan = { writes: [], changes: [], excepted: [], overridesSkipped: [] };
-  for (const manifest of findStackManifests(projectDir)) {
-    const absolute = join(projectDir, manifest);
-    const text = readFileSync(absolute, 'utf8');
-    const pkg = readJson(absolute);
-    if (!pkg) continue;
-    let changed = false;
-    for (const field of STACK_DEP_FIELDS) {
+  const plan: StackPlan = { writes: [], changes: [], excepted: [], overridesSkipped: [], held: [], stack: { ...stack } };
+  const manifests = findStackManifests(projectDir)
+    .map((manifest) => {
+      const absolute = join(projectDir, manifest);
+      return { manifest, absolute, text: readFileSync(absolute, 'utf8'), pkg: readJson(absolute) };
+    })
+    .filter((entry): entry is typeof entry & { pkg: JsonObject } => entry.pkg != null);
+  /** Each alignable declaration of a stack package in one manifest. */
+  const declarationsIn = ({ manifest, pkg }: (typeof manifests)[number]) =>
+    stackFieldsOf(pkg).flatMap((field) => {
       const deps = asObject(pkg[field]);
-      if (!deps) continue;
-      for (const name of Object.keys(deps)) {
-        const target = stack[name];
-        if (target == null) continue;
-        const specifier = deps[name];
-        if (!isAlignableSpecifier(specifier)) continue;
-        if (exceptionFor(exceptions, name, manifest)) {
-          plan.excepted.push({ manifest, name, specifier, reason: exceptions?.[name]?.reason ?? '' });
-          continue;
-        }
-        if (specifier === target) continue;
-        deps[name] = target;
-        plan.changes.push({ manifest, field, name, from: specifier, to: target });
-        changed = true;
+      if (!deps) return [];
+      return Object.entries(deps)
+        .filter((entry): entry is [string, string] => {
+          const [name, specifier] = entry;
+          return stack[name] != null && !isExpoManaged(name) && isAlignableSpecifier(specifier);
+        })
+        .map(([name, specifier]) => ({ field, deps, name, specifier, excepted: !!exceptionFor(exceptions, name, manifest) }));
+    });
+  holdBackDowngrades(plan, manifests.flatMap(declarationsIn), options.ahead);
+  const target = plan.stack;
+  for (const entry of manifests) {
+    const { manifest, absolute, text, pkg } = entry;
+    let changed = false;
+    for (const { field, deps, name, specifier, excepted } of declarationsIn(entry)) {
+      if (excepted) {
+        plan.excepted.push({ manifest, name, specifier, reason: exceptions?.[name]?.reason ?? '' });
+        continue;
       }
+      if (specifier === target[name]) continue;
+      deps[name] = target[name];
+      plan.changes.push({ manifest, field, name, from: specifier, to: target[name] });
+      changed = true;
     }
     // Overrides are read from the root manifest only; an override of a stack package that still names
     // the old version would hold every install of it there, whatever the dependency fields say.
     if (manifest === 'package.json') {
       for (const [field, overrides] of rootOverrideMaps(pkg)) {
-        if (alignOverrides(overrides, field, manifest, stack, exceptions, plan)) changed = true;
+        if (alignOverrides(overrides, field, manifest, target, exceptions, plan)) changed = true;
       }
     }
     if (changed) {
@@ -321,8 +456,45 @@ export function planStackSync(
       plan.writes.push({ path: absolute, contents: `${JSON.stringify(pkg, null, detectIndent(text))}${trailing}` });
     }
   }
-  planWorkspaceOverrides(projectDir, stack, exceptions, plan);
+  planWorkspaceOverrides(projectDir, target, exceptions, plan);
   return plan;
+}
+
+/**
+ * Hold a stack package at the project's own version rather than move it down to the release's, when
+ * a later release in the window (`ahead`) raises it past the release's version: in `plan.stack` it is
+ * set to the highest version the project declares, capped at the later release's.
+ */
+function holdBackDowngrades(
+  plan: StackPlan,
+  declarations: { name: string; specifier: string; excepted: boolean }[],
+  ahead: StackPlanOptions['ahead'],
+): void {
+  if (!ahead) return;
+  const highest = new Map<string, string>();
+  for (const { name, specifier, excepted } of declarations) {
+    const version = specifierVersion(specifier);
+    if (excepted || !version) continue;
+    const current = highest.get(name);
+    if (!current || compareVersions(version, current) > 0) highest.set(name, version);
+  }
+  for (const [name, own] of highest) {
+    const stackVersion = plan.stack[name];
+    const later = ahead.stack[name];
+    if (!later || compareVersions(later, stackVersion) <= 0 || compareVersions(own, stackVersion) <= 0) continue;
+    const version = compareVersions(own, later) > 0 ? later : own;
+    plan.stack[name] = version;
+    plan.held.push({ name, version, stackVersion, raisedBy: { release: ahead.release, version: later } });
+  }
+}
+
+/** `name kept at x (release lists y; release z raises it to w)`, for reports. */
+export function formatStackHolds(holds: StackHold[], release: string): string[] {
+  return holds.map(
+    (hold) =>
+      `${hold.name} kept at ${hold.version}, not moved down to ${hold.stackVersion} (release ${release}): ` +
+      `release ${hold.raisedBy.release} raises it to ${hold.raisedBy.version}`,
+  );
 }
 
 /** `key (value): reason` for each override stack sync left alone, for reports. */
@@ -338,20 +510,21 @@ export const STACK_FILE = '.nestled/stack.yaml';
  * `.nestled-updates/stack.yaml` (`schemaVersion: 1` and a `packages` map of exact versions), so the
  * template's `check-stack` can hold the project to it.
  */
-export function stackFileContents(release: string, stack: Stack): string {
+export function stackFileContents(release: string, stack: Stack, held: StackHold[] = []): string {
   const header = [
     `# The Nestled stack this project is aligned with: release ${release} of the upgrade feed.`,
     '# Written by `npx @nestledjs/upgrades apply`; do not edit by hand, it is rewritten on every apply.',
     '# To keep a package at another version, add a stackExceptions entry, with a reason, to',
     '# .nestled/upgrade-log.yaml.',
+    ...formatStackHolds(held, release).map((line) => `# ${line}.`),
   ];
   return `${header.join('\n')}\n${stringify({ schemaVersion: 1, packages: { ...stack } })}`;
 }
 
 /** Write `.nestled/stack.yaml` for `release`, unless it already says exactly that. Returns whether it wrote. */
-export function writeStackFile(projectDir: string, release: string, stack: Stack): boolean {
+export function writeStackFile(projectDir: string, release: string, stack: Stack, held: StackHold[] = []): boolean {
   const file = join(projectDir, STACK_FILE);
-  const contents = stackFileContents(release, stack);
+  const contents = stackFileContents(release, stack, held);
   if (existsSync(file) && lstatSync(file).isSymbolicLink()) return false;
   if (existsSync(file) && readFileSync(file, 'utf8') === contents) return false;
   mkdirSync(dirname(file), { recursive: true });
@@ -446,8 +619,9 @@ export function readLockfileVersions(projectDir: string): LockfileVersions | nul
 }
 
 export interface StackDriftEntry {
+  /** The package.json (project-relative); for an override, also the field: `package.json pnpm.overrides`. */
   manifest: string;
-  field: StackDepField;
+  field: StackDepField | StackOverrideField;
   name: string;
   declared: string;
   /** Lockfile-resolved version, when the lockfile lists it. */
@@ -481,12 +655,12 @@ export function stackDrift(
     const pkg = readJson(join(projectDir, manifest));
     if (!pkg) continue;
     const importer = normalizeDir(dirname(manifest));
-    for (const field of STACK_DEP_FIELDS) {
+    for (const field of stackFieldsOf(pkg)) {
       const deps = asObject(pkg[field]);
       if (!deps) continue;
       for (const [name, declared] of Object.entries(deps)) {
         const target = stack[name];
-        if (target == null || !isAlignableSpecifier(declared)) continue;
+        if (target == null || isExpoManaged(name) || !isAlignableSpecifier(declared)) continue;
         const exception = exceptionFor(exceptions, name, manifest);
         const expected = exception ? (exception.version ?? '') : target;
         // A peer dependency is never installed for its own importer, so only its specifier is compared.
@@ -495,6 +669,43 @@ export function stackDrift(
         entries.push({ manifest, field, name, declared, resolved, expected: expected || target, exception, drift });
       }
     }
+    if (manifest === 'package.json') {
+      for (const [field, overrides] of rootOverrideMaps(pkg)) {
+        entries.push(...overrideDrift(`${manifest} ${field}`, field, Object.entries(overrides), stack, exceptions));
+      }
+    }
   }
+  entries.push(...workspaceOverrideDrift(projectDir, stack, exceptions));
   return { entries, lockfile: lock ? relative(projectDir, lock.file) : undefined };
+}
+
+/**
+ * Root overrides compared the way sync aligns them: a bare-name override of a stack package holding an
+ * exact version is drift when it differs from the stack. Overrides sync leaves alone (selector keys,
+ * ranges, excepted packages) are not listed.
+ */
+function overrideDrift(
+  where: string,
+  field: StackOverrideField,
+  overrides: [string, unknown][],
+  stack: Stack,
+  exceptions: Record<string, StackException> | undefined,
+): StackDriftEntry[] {
+  const entries: StackDriftEntry[] = [];
+  for (const [name, value] of overrides) {
+    const decision = decideOverride(name, value, stack, exceptions);
+    if (decision.kind !== 'align' && decision.kind !== 'aligned') continue;
+    entries.push({ manifest: where, field, name, declared: String(value), expected: stack[name], drift: decision.kind === 'align' });
+  }
+  return entries;
+}
+
+/** `overrides:` in pnpm-workspace.yaml, compared like the root package.json's. */
+function workspaceOverrideDrift(
+  projectDir: string,
+  stack: Stack,
+  exceptions: Record<string, StackException> | undefined,
+): StackDriftEntry[] {
+  const overrides = asObject(readWorkspaceYaml(join(projectDir, 'pnpm-workspace.yaml'))?.toJS()?.overrides);
+  return overrides ? overrideDrift('pnpm-workspace.yaml overrides', 'overrides', Object.entries(overrides), stack, exceptions) : [];
 }

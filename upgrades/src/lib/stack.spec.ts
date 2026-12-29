@@ -10,6 +10,8 @@ import {
   formatStackChanges,
   isAlignableSpecifier,
   planStackSync,
+  compareVersions,
+  specifierVersion,
   stackDrift,
   stackFileContents,
   stackTargetRelease,
@@ -201,30 +203,64 @@ describe('planStackSync', () => {
     expect(readPkg('libs/ui/package.json').peerDependencies).toEqual({ react: '19.3.0' });
   });
 
-  it('covers the root and apps/*, libs/*, packages/* one level down, skipping node_modules', () => {
+  it('covers the root and every package.json under apps, libs, packages and tools, at any depth, as check-stack does', () => {
     writePkg('package.json', { dependencies: { react: '^19.0.0' } });
     writePkg('apps/web/package.json', { dependencies: { react: '^19.0.0' } });
     writePkg('libs/ui/package.json', { devDependencies: { react: '^19.0.0' } });
+    writePkg('libs/shared/apollo/package.json', { dependencies: { react: '^19.0.0' } });
     writePkg('packages/kit/package.json', { dependencies: { mjml: '^4.0.0' } });
+    writePkg('tools/scripts/package.json', { dependencies: { react: '^19.0.0' } });
+    // never package sources: installs, build output, caches, hidden directories
     writePkg('apps/web/node_modules/react/package.json', { name: 'react', dependencies: { react: '1.0.0' } });
     writePkg('node_modules/react/package.json', { name: 'react', dependencies: { react: '1.0.0' } });
-    writePkg('libs/group/deep/package.json', { dependencies: { react: '^19.0.0' } });
-    writePkg('tools/scripts/package.json', { dependencies: { react: '^19.0.0' } });
+    writePkg('apps/web/build/client/package.json', { dependencies: { react: '1.0.0' } });
+    writePkg('libs/ui/dist/package.json', { dependencies: { react: '1.0.0' } });
+    writePkg('libs/ui/.cache/package.json', { dependencies: { react: '1.0.0' } });
+    writePkg('other/package.json', { dependencies: { react: '1.0.0' } });
 
     expect(findStackManifests(dir)).toEqual([
       'package.json',
       'apps/web/package.json',
+      'libs/shared/apollo/package.json',
       'libs/ui/package.json',
       'packages/kit/package.json',
+      'tools/scripts/package.json',
     ]);
     writePlan(planStackSync(dir, STACK));
     expect(readPkg('apps/web/package.json').dependencies.react).toBe('19.3.0');
     expect(readPkg('libs/ui/package.json').devDependencies.react).toBe('19.3.0');
+    expect(readPkg('libs/shared/apollo/package.json').dependencies.react).toBe('19.3.0');
     expect(readPkg('packages/kit/package.json').dependencies.mjml).toBe('5.1.0');
+    expect(readPkg('tools/scripts/package.json').dependencies.react).toBe('19.3.0');
     // outside the covered set: untouched
-    expect(readPkg('libs/group/deep/package.json').dependencies.react).toBe('^19.0.0');
-    expect(readPkg('tools/scripts/package.json').dependencies.react).toBe('^19.0.0');
+    expect(readPkg('apps/web/build/client/package.json').dependencies.react).toBe('1.0.0');
+    expect(readPkg('libs/ui/dist/package.json').dependencies.react).toBe('1.0.0');
+    expect(readPkg('other/package.json').dependencies.react).toBe('1.0.0');
     expect(readPkg('apps/web/node_modules/react/package.json').dependencies.react).toBe('1.0.0');
+  });
+
+  it("aligns only a published library's devDependencies, leaving the ranges it supports", () => {
+    writePkg('libs/kit/package.json', {
+      name: '@example/kit',
+      version: '1.0.0',
+      publishConfig: { access: 'public' },
+      dependencies: { mjml: '^4.0.0' },
+      peerDependencies: { react: '>=18' },
+      devDependencies: { react: '^19.0.0' },
+    });
+    writePkg('libs/private/package.json', { private: true, publishConfig: {}, peerDependencies: { react: '>=18' } });
+    writePlan(planStackSync(dir, STACK));
+    const kit = readPkg('libs/kit/package.json');
+    expect(kit.dependencies.mjml).toBe('^4.0.0');
+    expect(kit.peerDependencies.react).toBe('>=18');
+    expect(kit.devDependencies.react).toBe('19.3.0');
+    expect(readPkg('libs/private/package.json').peerDependencies.react).toBe('19.3.0');
+  });
+
+  it('never aligns an Expo-managed package', () => {
+    writePkg('apps/mobile/package.json', { dependencies: { expo: '~54.0.0', 'react-native': '0.81.0' } });
+    const plan = planStackSync(dir, { ...STACK, expo: '54.0.1', 'react-native': '0.81.4' });
+    expect(plan.changes).toEqual([]);
   });
 
   it('skips a symlinked package.json, which would change a file outside the project', () => {
@@ -284,6 +320,94 @@ describe('planStackSync', () => {
     expect(exceptionFor(exceptions, 'react', 'package.json')).toBeUndefined();
     expect(exceptionFor(exceptions, 'react-dom', 'apps/mobile/package.json')).toBeUndefined();
     expect(exceptionFor({ react: { paths: [] } }, 'react', 'package.json')).toBeDefined();
+  });
+
+  it('reads an exception path ending in /** or / as the folder, and a null paths: as everywhere', () => {
+    for (const path of ['apps/mobile/**', 'apps/mobile/', 'apps/mobile']) {
+      const exceptions = { react: { paths: [path] } };
+      expect(exceptionFor(exceptions, 'react', 'apps/mobile/package.json')).toBeDefined();
+      expect(exceptionFor(exceptions, 'react', 'apps/mobile/screens/package.json')).toBeDefined();
+      expect(exceptionFor(exceptions, 'react', 'apps/mobile-admin/package.json')).toBeUndefined();
+      expect(exceptionFor(exceptions, 'react', 'package.json')).toBeUndefined();
+    }
+    const everywhere = { react: { paths: null } } as unknown as Record<string, StackException>;
+    expect(exceptionFor(everywhere, 'react', 'libs/ui/package.json')).toBeDefined();
+    expect(exceptionFor({ react: { paths: [''] } }, 'react', 'libs/ui/package.json')).toBeDefined();
+  });
+
+  it('honours a path-scoped exception in a nested manifest', () => {
+    writePkg('libs/shared/apollo/package.json', { dependencies: { react: '19.1.0' } });
+    writePkg('libs/ui/package.json', { dependencies: { react: '19.1.0' } });
+    const exceptions = { react: { paths: ['libs/shared/**'], reason: 'Held.' } };
+    writePlan(planStackSync(dir, STACK, exceptions));
+    expect(readPkg('libs/shared/apollo/package.json').dependencies.react).toBe('19.1.0');
+    expect(readPkg('libs/ui/package.json').dependencies.react).toBe('19.3.0');
+  });
+});
+
+describe('planStackSync: a later release in the window', () => {
+  const RELEASE = { stripe: '22.0.2', react: '19.3.0' };
+  const ahead = { release: '2026.03.0', stack: { stripe: '22.6.2', react: '19.3.0' } };
+
+  it('never moves a package down that the later release raises: holds it at the project version', () => {
+    writePkg('package.json', { dependencies: { stripe: '22.1.1', react: '^19.0.0' } });
+    writePkg('apps/api/package.json', { dependencies: { stripe: '^22.0.0' } });
+    const plan = planStackSync(dir, RELEASE, undefined, { ahead });
+    writePlan(plan);
+    expect(readPkg('package.json').dependencies).toEqual({ stripe: '22.1.1', react: '19.3.0' });
+    // a lower declaration is brought to the held version, not to the release's
+    expect(readPkg('apps/api/package.json').dependencies.stripe).toBe('22.1.1');
+    expect(plan.stack).toEqual({ stripe: '22.1.1', react: '19.3.0' });
+    expect(plan.held).toEqual([
+      { name: 'stripe', version: '22.1.1', stackVersion: '22.0.2', raisedBy: { release: '2026.03.0', version: '22.6.2' } },
+    ]);
+  });
+
+  it('caps a hold at the later release version', () => {
+    writePkg('package.json', { dependencies: { stripe: '23.0.0' } });
+    const plan = planStackSync(dir, RELEASE, undefined, { ahead });
+    expect(plan.stack.stripe).toBe('22.6.2');
+  });
+
+  it('moves a package down when the later release does not raise it, or with no later release', () => {
+    writePkg('package.json', { dependencies: { stripe: '22.1.1' } });
+    const notRaised = { release: '2026.03.0', stack: { stripe: '22.0.2' } };
+    expect(planStackSync(dir, RELEASE, undefined, { ahead: notRaised }).changes.map((c) => c.to)).toEqual(['22.0.2']);
+    expect(planStackSync(dir, RELEASE).changes.map((c) => c.to)).toEqual(['22.0.2']);
+    expect(planStackSync(dir, RELEASE).held).toEqual([]);
+  });
+
+  it('raises a package that is behind the release as usual', () => {
+    writePkg('package.json', { dependencies: { stripe: '21.0.0' } });
+    const plan = planStackSync(dir, RELEASE, undefined, { ahead });
+    expect(plan.changes.map((c) => c.to)).toEqual(['22.0.2']);
+    expect(plan.held).toEqual([]);
+  });
+
+  it('notes a held package in the stack file', () => {
+    const text = stackFileContents('2026.02.0', { stripe: '22.1.1' }, [
+      { name: 'stripe', version: '22.1.1', stackVersion: '22.0.2', raisedBy: { release: '2026.03.0', version: '22.6.2' } },
+    ]);
+    expect(text).toContain('# stripe kept at 22.1.1, not moved down to 22.0.2 (release 2026.02.0): release 2026.03.0 raises it to 22.6.2.');
+    expect(parse(text)).toEqual({ schemaVersion: 1, packages: { stripe: '22.1.1' } });
+  });
+});
+
+describe('compareVersions and specifierVersion', () => {
+  it('orders by semver precedence', () => {
+    expect(compareVersions('22.1.1', '22.0.2')).toBe(1);
+    expect(compareVersions('22.0.10', '22.0.9')).toBe(1);
+    expect(compareVersions('1.0.0-rc.1', '1.0.0')).toBe(-1);
+    expect(compareVersions('1.0.0-rc.2', '1.0.0-rc.10')).toBe(-1);
+    expect(compareVersions('1.0.0+build', '1.0.0')).toBe(0);
+  });
+
+  it('reads the version of an exact, caret or tilde specifier only', () => {
+    expect(specifierVersion('22.1.1')).toBe('22.1.1');
+    expect(specifierVersion('^22.1.1')).toBe('22.1.1');
+    expect(specifierVersion('~1.2.3-beta.1')).toBe('1.2.3-beta.1');
+    expect(specifierVersion('>=18')).toBeUndefined();
+    expect(specifierVersion('1.x')).toBeUndefined();
   });
 });
 
@@ -364,6 +488,32 @@ describe('stackDrift', () => {
   it('never counts an exception without a version as drift', () => {
     writePkg('package.json', { dependencies: { react: '18.0.0' } });
     expect(stackDrift(dir, STACK, { react: { reason: 'Kept.' } }).entries[0].drift).toBe(false);
+  });
+  it('compares exact-version root overrides the way sync aligns them', () => {
+    writePkg('package.json', {
+      dependencies: { react: '19.3.0' },
+      pnpm: { overrides: { react: '19.0.0', 'react-dom': '^19.0.0', 'foo>react': '18.0.0' } },
+      overrides: { mjml: '5.1.0' },
+      resolutions: { '@types/react': '19.0.0' },
+    });
+    writeFileSync(join(dir, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\noverrides:\n  react-dom: 19.0.0 # pinned\n');
+    const drifted = stackDrift(dir, STACK)
+      .entries.filter((e) => e.drift)
+      .map((e) => [e.manifest, e.name, e.declared, e.expected]);
+    expect(drifted).toEqual([
+      ['package.json pnpm.overrides', 'react', '19.0.0', '19.3.0'],
+      ['package.json resolutions', '@types/react', '19.0.0', '19.3.1'],
+      ['pnpm-workspace.yaml overrides', 'react-dom', '19.0.0', '19.3.0'],
+    ]);
+    // an aligned override is listed, not drift; a range or selector key, as sync leaves it, is not listed
+    const entries = stackDrift(dir, STACK).entries;
+    expect(entries.find((e) => e.manifest === 'package.json overrides')).toMatchObject({ name: 'mjml', drift: false });
+    expect(entries.some((e) => e.name === 'foo>react' || e.declared === '^19.0.0')).toBe(false);
+  });
+
+  it('leaves out an override of a package with an exception', () => {
+    writePkg('package.json', { pnpm: { overrides: { react: '19.0.0' } } });
+    expect(stackDrift(dir, STACK, { react: { paths: ['apps/mobile'], reason: 'Expo.' } }).entries).toEqual([]);
   });
 });
 

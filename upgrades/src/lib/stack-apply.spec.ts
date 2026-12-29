@@ -211,9 +211,15 @@ describe('apply: stack sync', () => {
     expect(count(installLog)).toBe(0);
     expect(count(verifyLog)).toBe(0);
     expect(git(repo, ['rev-parse', 'HEAD'])).toBe(head);
-    expect(readFileSync(join(repo, '.nestled', 'upgrade-log.yaml'), 'utf8')).toBe(ledger);
-    // the stack file is the only thing written, for the template's check-stack to read
+    // bookkeeping only: the stack record names the release the project is aligned with, nothing moved
+    const log = readUpgradeLog(repo);
+    expect(log.template).toEqual(parse(ledger).template);
+    expect(log.stack).toMatchObject({ release: '2026.02.0', changed: [] });
     expect(parse(readFileSync(join(repo, '.nestled', 'stack.yaml'), 'utf8'))).toEqual({ schemaVersion: 1, packages: STACK });
+    // and a second run rewrites nothing
+    const after = readFileSync(join(repo, '.nestled', 'upgrade-log.yaml'), 'utf8');
+    applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+    expect(readFileSync(join(repo, '.nestled', 'upgrade-log.yaml'), 'utf8')).toBe(after);
   });
 
   it('still works with a manifest whose releases carry no stack', () => {
@@ -635,5 +641,207 @@ describe('nestled-update stack and status', () => {
     const { code, out } = captureLog(() => run(['stack', '--project', repo, '--fix']));
     expect(code).toBe(1);
     expect(out).toContain('Unknown option for stack: --fix');
+  });
+});
+
+describe('apply: .nestled/stack.yaml is written before verification', () => {
+  it("lets a verification that reads it (the template's check-stack) see the release being applied", () => {
+    initBaseline(repo, { at: '2026.01.0' });
+    mkdirSync(join(repo, '.nestled'), { recursive: true });
+    writeFileSync(join(repo, '.nestled', 'stack.yaml'), 'schemaVersion: 1\npackages:\n  react: 19.2.0\n');
+    commitAll('aligned with an older release');
+    writeFeed('2026.02.0', [{ id: '2026.02.0', stack: STACK }]);
+
+    const result = applyRun(repo, {
+      manifestFile: manifestFile(),
+      verification: [`grep -q 'react: 19.3.0' .nestled/stack.yaml && grep -q '"react": "19.3.0"' package.json`],
+    });
+
+    expect(result.status).toBe('applied');
+    expect(result.stack?.changed).toEqual(['react@^19.0.0→19.3.0', 'react-dom@^19.0.0→19.3.0']);
+    expect(parse(readFileSync(join(repo, '.nestled', 'stack.yaml'), 'utf8')).packages).toEqual(STACK);
+  });
+
+  it('puts the previous stack file back when verification fails', () => {
+    initBaseline(repo, { at: '2026.01.0' });
+    mkdirSync(join(repo, '.nestled'), { recursive: true });
+    const previous = 'schemaVersion: 1\npackages:\n  react: 19.2.0\n';
+    writeFileSync(join(repo, '.nestled', 'stack.yaml'), previous);
+    commitAll('aligned with an older release');
+    writeFeed('2026.02.0', [{ id: '2026.02.0', stack: STACK, notes: patchNote('note-1', 'one.diff', 'hello world\n') }]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: ['exit 3'] });
+
+    expect(result.status).toBe('verification-failed');
+    expect(readFileSync(join(repo, '.nestled', 'stack.yaml'), 'utf8')).toBe(previous);
+    expect(git(repo, ['status', '--porcelain']).trim()).toBe('');
+  });
+});
+
+describe('apply: a rolled-back run leaves the ledger exactly as it was', () => {
+  function seedLedger(): string {
+    const ledger = join(repo, '.nestled', 'upgrade-log.yaml');
+    writeFileSync(
+      ledger,
+      [
+        'template:',
+        '  channel: stable',
+        '  baselineRelease: 2026.01.0  # where the project is',
+        '  lastReviewedCommit: aaa111',
+        'upgrades:',
+        '  note-0: adapted',
+        'stack:',
+        '  release: 2026.01.0',
+        '  syncedAt: 2026-01-01T00:00:00.000Z',
+        '  changed: []',
+        '',
+      ].join('\n'),
+    );
+    commitAll('ledger');
+    return readFileSync(ledger, 'utf8');
+  }
+
+  it('after a stack-only sync for a release with no notes fails verification', () => {
+    const before = seedLedger();
+    writeFeed('2026.02.0', [{ id: '2026.02.0', stack: STACK }]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: ['exit 3'] });
+
+    expect(result.status).toBe('verification-failed');
+    expect(result.baselineRelease).toBe('2026.01.0');
+    expect(readFileSync(join(repo, '.nestled', 'upgrade-log.yaml'), 'utf8')).toBe(before);
+    expect(existsSync(join(repo, '.nestled', 'stack.yaml'))).toBe(false);
+    expect(readPkg('package.json').dependencies.react).toBe('^19.0.0');
+  });
+
+  it('after applying notes across releases fails verification', () => {
+    const before = seedLedger();
+    writeFeed('2026.03.0', [
+      { id: '2026.02.0', notes: patchNote('note-1', 'one.diff', 'hello world\n') },
+      { id: '2026.03.0', stack: STACK, notes: [] },
+    ]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: ['exit 3'] });
+
+    expect(result.status).toBe('verification-failed');
+    expect(readFileSync(join(repo, '.nestled', 'upgrade-log.yaml'), 'utf8')).toBe(before);
+    const log = readUpgradeLog(repo);
+    expect(log.template.baselineRelease).toBe('2026.01.0');
+    expect(log.template.lastReviewedCommit).toBe('aaa111');
+    expect(log.upgrades['note-1']).toBeUndefined();
+    expect(log.stack?.release).toBe('2026.01.0');
+  });
+
+  it('after the stack install fails', () => {
+    const before = seedLedger();
+    writeFeed('2026.02.0', [{ id: '2026.02.0', stack: STACK, notes: patchNote('note-1', 'one.diff', 'hello world\n') }]);
+    process.env.FAIL_INSTALL = '1';
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    expect(result.status).toBe('blocked');
+    expect(readFileSync(join(repo, '.nestled', 'upgrade-log.yaml'), 'utf8')).toBe(before);
+  });
+});
+
+describe('apply: several releases behind', () => {
+  it('never moves a package down to an intermediate release stack that a later release raises', () => {
+    writePkg('package.json', { name: 'project-a', dependencies: { react: '^19.0.0', stripe: '22.1.1' } });
+    writePkg('libs/shared/billing/package.json', { name: 'billing', dependencies: { stripe: '22.1.1' } });
+    commitAll('stripe');
+    writeFeed('2026.03.0', [
+      { id: '2026.02.0', stack: { ...STACK, stripe: '22.0.2' }, notes: patchNote('note-1', 'one.diff', 'hello world\n') },
+      { id: '2026.03.0', stack: { ...STACK, stripe: '22.6.2' }, notes: badNote('note-2', 'two.diff') },
+    ]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    // stopped at note-2, so aligned with 2026.02.0, but stripe is not moved down on the way
+    expect(result.blocked).toMatchObject({ id: 'note-2', keptEarlier: true });
+    expect(result.stack?.release).toBe('2026.02.0');
+    expect(result.stack?.held).toEqual([
+      'stripe kept at 22.1.1, not moved down to 22.0.2 (release 2026.02.0): release 2026.03.0 raises it to 22.6.2',
+    ]);
+    expect(readPkg('package.json').dependencies).toEqual({ react: '19.3.0', stripe: '22.1.1' });
+    expect(readPkg('libs/shared/billing/package.json').dependencies.stripe).toBe('22.1.1');
+    // the stack file agrees with the manifests, so check-stack passes
+    expect(parse(readFileSync(join(repo, '.nestled', 'stack.yaml'), 'utf8')).packages).toEqual({ ...STACK, stripe: '22.1.1' });
+  });
+
+  it('aligns with the newest release when the run gets through every release', () => {
+    writePkg('package.json', { name: 'project-a', dependencies: { stripe: '22.1.1' } });
+    commitAll('stripe');
+    writeFeed('2026.03.0', [
+      { id: '2026.02.0', stack: { stripe: '22.0.2' }, notes: patchNote('note-1', 'one.diff', 'hello world\n') },
+      { id: '2026.03.0', stack: { stripe: '22.6.2' }, notes: [] },
+    ]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    expect(result.status).toBe('applied');
+    expect(result.stack).toMatchObject({ release: '2026.03.0', changed: ['stripe@22.1.1→22.6.2'] });
+    expect(git(repo, ['log', '--format=%s']).includes('Sync Nestled stack to release 2026.02.0')).toBe(false);
+  });
+
+  it('aligns nested workspace manifests, as check-stack checks them', () => {
+    writePkg('libs/shared/apollo/package.json', { name: 'apollo', dependencies: { react: '^19.0.0' } });
+    commitAll('nested');
+    writeFeed('2026.02.0', [{ id: '2026.02.0', stack: STACK }]);
+
+    applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    expect(readPkg('libs/shared/apollo/package.json').dependencies.react).toBe('19.3.0');
+  });
+});
+
+describe('apply: the stack record', () => {
+  it('names the release the project is aligned with even when the final run changes nothing', () => {
+    writePkg('package.json', { name: 'project-a', dependencies: { react: '19.3.0' } });
+    writePkg('apps/web/package.json', { name: 'web', dependencies: { 'react-dom': '19.3.0' } });
+    commitAll('aligned');
+    const log = readUpgradeLog(repo);
+    log.stack = { release: '2026.01.0', syncedAt: '2026-01-01T00:00:00.000Z', changed: ['react@19.2.0→19.3.0'] };
+    writeUpgradeLog(repo, log);
+    commitAll('stale record');
+    writeFeed('2026.02.0', [{ id: '2026.02.0', stack: STACK, notes: patchNote('note-1', 'one.diff', 'hello world\n') }]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    expect(result.status).toBe('applied');
+    expect(result.stack).toMatchObject({ release: '2026.02.0', changed: [] });
+    expect(readUpgradeLog(repo).stack).toMatchObject({ release: '2026.02.0', changed: [] });
+  });
+
+  it('is brought up to date by an up-to-date run too', () => {
+    writePkg('package.json', { name: 'project-a', dependencies: { react: '19.3.0' } });
+    writePkg('apps/web/package.json', { name: 'web', dependencies: { 'react-dom': '19.3.0' } });
+    initBaseline(repo, { at: '2026.02.0' });
+    const log = readUpgradeLog(repo);
+    log.stack = { release: '2026.01.0', syncedAt: '2026-01-01T00:00:00.000Z', changed: ['react@19.3.0→19.2.0'] };
+    writeUpgradeLog(repo, log);
+    commitAll('stale record');
+    writeFeed('2026.02.0', [{ id: '2026.02.0', stack: STACK }]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    expect(result.status).toBe('up-to-date');
+    expect(readUpgradeLog(repo).stack).toMatchObject({ release: '2026.02.0', changed: [] });
+  });
+});
+
+describe('apply: commit trailers', () => {
+  it('appends the trailers .nestled/config.yaml asks for to every commit it makes', () => {
+    writeFileSync(join(repo, '.nestled', 'config.yaml'), 'commitTrailers:\n  - "Refs: UPGRADE-1"\n');
+    commitAll('config');
+    writeFeed('2026.02.0', [{ id: '2026.02.0', stack: STACK, notes: patchNote('note-1', 'one.diff', 'hello world\n') }]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    expect(result.status).toBe('applied');
+    const bodies = git(repo, ['log', '-2', '--format=%B%x00']).split('\0').map((b) => b.trim()).filter(Boolean);
+    expect(bodies).toEqual([
+      'Sync Nestled stack to release 2026.02.0\n\nRefs: UPGRADE-1',
+      'Apply Nestled upgrade note-1\n\nRefs: UPGRADE-1',
+    ]);
   });
 });

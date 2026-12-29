@@ -149,6 +149,11 @@ export interface SiteConfig {
   autoPR?: boolean;
   /** Base branch for the PR (default: the current branch's tracking base). */
   defaultBranch?: string;
+  /**
+   * Trailer lines (`Key: value`) appended to every commit `apply` makes, for a project whose commit
+   * hooks or CI require one (a sign-off, a ticket reference). A single string is one trailer.
+   */
+  commitTrailers?: string[] | string;
   template?: { remote?: string; ref?: string };
 }
 
