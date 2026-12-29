@@ -185,6 +185,10 @@ function printStackSync(stack: StackSyncInfo | undefined): void {
   } else {
     console.log(`Stack already aligned with release ${stack.release}.`);
   }
+  if (stack.held?.length) {
+    console.log('Not moved down, because a later release raises them:');
+    for (const hold of stack.held) console.log(`  • ${hold}`);
+  }
   if (stack.overridesSkipped?.length) {
     console.log('Overrides of stack packages left alone (align them by hand if they should follow the stack):');
     for (const skip of stack.overridesSkipped) console.log(`  • ${skip}`);
@@ -321,10 +325,11 @@ Commands:
             baseline past every release whose notes are all terminal. Then align every
             package.json that already declares a stack package, and any root override of one
             that holds an exact version, with the stack of the release the project is on (never
-            adds one; skips stackExceptions), install, commit, verify, and write that stack to
-            .nestled/stack.yaml. Stops at the first note that cannot go in, reports it as needing
-            adaptation and leaves it pending, keeping the notes before it and the stack sync;
-            failed verification rolls the whole run back. Never switches branches unless
+            adds one; skips stackExceptions; never moves a package down that a later release
+            raises), install, commit, write that stack to .nestled/stack.yaml, and verify.
+            Stops at the first note that cannot go in, reports it as needing adaptation and
+            leaves it pending, keeping the notes before it and the stack sync; failed
+            verification rolls the whole run back, ledger and stack file included. Never switches branches unless
             --branch is given, never overwrites an outcome already in .nestled/upgrade-log.yaml,
             and never records a note as blocked.
   help      Show this help

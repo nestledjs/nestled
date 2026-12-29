@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.7.0
+
+Fixes from rolling one release into several apps at once. A minor version, not a patch: a rolled-back
+run no longer moves the baseline, and the stack sync now reaches manifests it used to skip, both
+changes a user will notice.
+
+- **`.nestled/stack.yaml` is written before verification.** A verification that runs the template's
+  `check-stack` read the previous release's stack file, saw the run's own stack sync as drift, failed,
+  and rolled the run back. The file for the release being applied is now in place before verification
+  runs, and a rollback puts the previous file back (or removes it, if there was none).
+- **A rollback leaves the ledger exactly as it was.** After a failed verification or a failed stack
+  install, `.nestled/upgrade-log.yaml` keeps every byte it had before the run: no `baselineRelease`,
+  `lastReviewedCommit`, `stack:` record or outcome from the run survives. Before, a run with nothing
+  pending wrote the advanced baseline before its stack sync, and a rolled-back run still advanced the
+  baseline past releases with no notes, such as one that only raises the stack. A run that stops at its
+  very first note, having made nothing, still advances past the releases before it that the ledger
+  already shows complete, as a note recorded as `blocked` does.
+- **The stack sync covers every manifest `check-stack` checks.** Every `package.json` under `apps/`,
+  `libs/`, `packages/` and `tools/` at any depth (for example `libs/shared/<name>/package.json`), not
+  only one level down, skipping `node_modules`, `dist`, `build`, `coverage`, `tmp`, `.nx`, `.cache` and
+  hidden directories, as `check-stack` does. As there, a published library (not `private`, with a
+  `publishConfig`) keeps the ranges in its `dependencies` and `peerDependencies`, and Expo-managed
+  packages are left alone. A `stackExceptions` path may end in `/` or `/**`; a missing, null or empty
+  `paths:` means the whole project.
+- **No downgrade on the way to a newer release.** When a run stops short of the channel's newest
+  release (a note needing adaptation or review) and so aligns with an earlier release's stack, a package
+  the project already has above that release's version is no longer moved down when a later release on
+  the channel raises it: it stays at the project's version (at most the later release's). The output
+  lists it, and `.nestled/stack.yaml` records that version, with a comment, so `check-stack` agrees with
+  the manifests.
+- **The `stack:` record follows the release.** When the project is aligned with a release other than
+  the one the record names and nothing needed to change, the record now names that release, with
+  `changed: []`, instead of keeping an older release and its changes. An unchanged release is not
+  rewritten, so a record keeps the changes its sync made.
+- **Drift includes overrides.** `status` and `stack` compare root overrides the way `apply` aligns them:
+  a bare-name `pnpm.overrides`, `overrides`, `resolutions` or `pnpm-workspace.yaml` override of a stack
+  package holding an exact version that differs is listed.
+- **Commit trailers.** `commitTrailers` in `.nestled/config.yaml` (a list, or one string) is appended
+  to every commit `apply` makes, for a project whose hooks or CI require a trailer.
+
 ## 0.6.0
 
 `apply` now keeps the notes that applied cleanly when a later one needs adaptation, aligns

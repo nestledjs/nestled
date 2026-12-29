@@ -84,6 +84,13 @@ usually your own PR branch. It's the step that moves `baselineRelease` and
   `.nestled/` (and the repository root's) count as bookkeeping. Another
   project's uncommitted `.nestled/` in the same repository is uncommitted work
   like any other, so a run needs `--allow-dirty` and leaves it alone.
+- **A rollback leaves the ledger exactly as it was (0.7.0).** When a run is rolled
+  back (failed verification, a failed stack install, ...),
+  `.nestled/upgrade-log.yaml` and `.nestled/stack.yaml` go back byte for byte to
+  how they were before the run: no outcome, `baselineRelease`,
+  `lastReviewedCommit` or `stack:` record from it survives. Before 0.7.0 the
+  baseline could still move past a release whose stack sync had just been rolled
+  back.
 - **It never overwrites an outcome already in the ledger.** An outcome you
   recorded in `.nestled/upgrade-log.yaml`, terminal or not, stays exactly as you
   wrote it. `apply` records an outcome (`applied`, `superseded`, `needs-review`,
@@ -108,8 +115,8 @@ usually your own PR branch. It's the step that moves `baselineRelease` and
   committed, or left other changes behind), or verification fails, the whole run
   is rolled back as before. No PR is opened for a run that stopped.
 - **It advances the baseline as far as it can.** On every run that gets past the
-  up-front refusals above, including one that stops at a note needing
-  adaptation, the baseline moves past each release whose notes all have a
+  up-front refusals above and is not rolled back, including one that stops at a
+  note needing adaptation, the baseline moves past each release whose notes all have a
   terminal outcome (`applied`, `adapted`, `skipped`, `superseded`,
   `not-applicable`), and stops at the first release that still has unfinished
   work. When everything up to the channel pointer is terminal, `apply` makes no
@@ -140,10 +147,23 @@ After applying pending notes, `apply` runs a **stack sync** with the stack of th
 release the project's baseline ends on: the newest release it applied, or, when
 nothing was pending, the release it was already on.
 
-- **Align-if-present.** In the root `package.json` and in each `apps/*`, `libs/*`
-  and `packages/*` one level down, every `dependencies`, `devDependencies` and
+- **Align-if-present.** In the root `package.json` and in every `package.json`
+  under `apps/`, `libs/`, `packages/` and `tools/`, at any depth (0.7.0; before,
+  only one level down), every `dependencies`, `devDependencies` and
   `peerDependencies` entry naming a stack package is set to the stack's exact
-  version. A package the project doesn't declare is never added.
+  version. These are the manifests the template's `check-stack` checks, found the
+  same way: `node_modules`, `dist`, `build`, `coverage`, `tmp`, `.nx`, `.cache`
+  and hidden directories are skipped. A package the project doesn't declare is
+  never added. A library published from the project (not `private`, with a
+  `publishConfig`) keeps the ranges in its `dependencies` and
+  `peerDependencies`; only its `devDependencies` are aligned. Expo-managed
+  packages are never aligned.
+- **Never down, then up again (0.7.0).** When the run stops short of the
+  channel's newest release (a note needing adaptation or review), a package the
+  project already has above the release's version is not moved down if a later
+  release on the channel raises it: it stays at the project's version (at most
+  the later release's), the output says so, and `.nestled/stack.yaml` records
+  that version so `check-stack` agrees.
 - **Overrides (0.6.0).** A root override of a stack package that holds an exact
   version is set to the stack version too: `pnpm.overrides`, `overrides` and
   `resolutions` in the root `package.json`, and `overrides:` in
@@ -161,7 +181,9 @@ nothing was pending, the release it was already on.
   lockfile, and the change is committed as `Sync Nestled stack to release <id>`
   on the current branch, and the same verification as a package-release note
   runs. A failed install or verification rolls the whole run back, like any
-  other step. Success is recorded in `.nestled/upgrade-log.yaml`:
+  other step. The release the project is aligned with is recorded in
+  `.nestled/upgrade-log.yaml`, with what changed (0.7.0: also when nothing did,
+  with `changed: []`, whenever the record named another release):
 
   ```yaml
   stack:
@@ -175,8 +197,11 @@ nothing was pending, the release it was already on.
   run synced it or it already was, `apply` writes that release's stack to
   `.nestled/stack.yaml`, in the same format as the template's
   `.nestled-updates/stack.yaml` (`schemaVersion: 1` and a `packages` map). The
-  template's `check-stack` reads it to hold the project to the stack. Like the
-  ledger it is left uncommitted: commit the two together.
+  template's `check-stack` reads it to hold the project to the stack. Since
+  0.7.0 it is written before verification runs, so a verification that runs
+  `check-stack` checks against the release being applied; a rollback puts the
+  previous file back. Like the ledger it is left uncommitted: commit the two
+  together.
 - When the project is already aligned, nothing is installed, verified or
   committed. When nothing was pending and the tree is dirty (without
   `--allow-dirty`), HEAD is detached, or a git operation is in progress, `apply`
@@ -198,7 +223,9 @@ stackExceptions:
 ```
 
 With `paths`, the exception covers only `package.json` files at or under those
-directories. `apply` never writes `stackExceptions`.
+directories; a path may end in `/` or `/**` (`apps/mobile/**` means the folder
+`apps/mobile`). A missing, null or empty `paths:` means the whole project.
+`apply` never writes `stackExceptions`.
 
 ### Drift
 
@@ -206,8 +233,21 @@ directories. `apply` never writes `stackExceptions`.
 declared stack package with the stack of the newest release on the project's
 channel: the declared specifier, and the version resolved in `pnpm-lock.yaml`
 (or `package-lock.json`). It lists each entry that differs and the active
-exceptions; an excepted entry is compared with the exception's `version`. It
-changes nothing.
+exceptions; an excepted entry is compared with the exception's `version`. Root
+overrides are compared the way `apply` aligns them (0.7.0): a bare-name
+`pnpm.overrides`, `overrides`, `resolutions` or `pnpm-workspace.yaml` override of a
+stack package holding an exact version that differs is listed too. It changes
+nothing.
+
+## Commit trailers (0.7.0)
+
+A project whose commit hooks or CI require a trailer on every commit can list
+them in `.nestled/config.yaml`; `apply` appends them to each commit it makes:
+
+```yaml
+commitTrailers:
+  - "Refs: UPGRADE-1"
+```
 
 ## CLI
 
