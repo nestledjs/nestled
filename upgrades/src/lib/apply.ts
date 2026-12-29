@@ -363,12 +363,12 @@ function inferVerification(cwd: string): string[] {
  * starts with one that is not on PATH is skipped with a warning instead of failing the run: the
  * upgrade itself is not at fault, and the project's CI still runs the check.
  */
-const OPTIONAL_VERIFICATION_TOOLS = ['actionlint'];
+const OPTIONAL_VERIFICATION_TOOLS = new Set(['actionlint']);
 
 /** Why `command` should be skipped, or null to run it. */
 export function optionalToolMissing(cwd: string, command: string): string | null {
   const tool = command.trim().split(/\s+/)[0];
-  if (!OPTIONAL_VERIFICATION_TOOLS.includes(tool)) return null;
+  if (!OPTIONAL_VERIFICATION_TOOLS.has(tool)) return null;
   const found = spawnSync(`command -v ${tool}`, { cwd, shell: true, encoding: 'utf8' });
   if ((found.status ?? 1) === 0 && (found.stdout ?? '').trim() !== '') return null;
   return `${tool} is not installed (not on PATH); skipped. Install it to run this check locally; CI still runs it.`;
@@ -953,6 +953,12 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
     if (!head || movedAway() || notRolledBack) return false;
     if (gitOutput(root, ['rev-parse', 'HEAD']) !== head || operationsInProgress(projectDir).length) return false;
     const paths = [...touched].filter((path) => !isBookkeeping(path));
+    if (!resetPathsTo(head, paths)) return false;
+    if (gitOutput(root, ['rev-parse', 'HEAD']) !== head) return false;
+    return [...dirtyPaths(root)].every((path) => dirtyAtStart.has(path) || isBookkeeping(path));
+  }
+  /** Put each of `paths` back to how `head` has it (index and working tree). False when a step failed. */
+  function resetPathsTo(head: string, paths: string[]): boolean {
     try {
       const inHead = inTree(head, paths);
       const atStart = startCommit ? inTree(startCommit, paths) : new Set<string>();
@@ -979,11 +985,10 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
           changes.restore([path]);
         }
       }
+      return true;
     } catch {
       return false;
     }
-    if (gitOutput(root, ['rev-parse', 'HEAD']) !== head) return false;
-    return [...dirtyPaths(root)].every((path) => dirtyAtStart.has(path) || isBookkeeping(path));
   }
   let blocked: BlockedInfo | null = null;
   /**

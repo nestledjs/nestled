@@ -200,6 +200,12 @@ function printVerificationSkips(result: ApplyRunResult): void {
   }
 }
 
+/** How a note went in, for listing: ` (3-way)`, ` (already present)`, or nothing. */
+function viaLabel(note: ApplyRunResult['applied'][number]): string {
+  if (note.via3way) return ' (3-way)';
+  return note.alreadyApplied ? ' (already present)' : '';
+}
+
 function onBranch(result: ApplyRunResult): string {
   return result.branch ? `branch ${result.branch}` : 'the detached HEAD';
 }
@@ -259,8 +265,7 @@ function reportApply(result: ApplyRunResult): number {
       if (result.blocked?.keptEarlier) {
         console.error(`Kept ${result.applied.length} note(s) that applied cleanly, committed and verified on ${onBranch(result)}:`);
         for (const note of result.applied) {
-          const via = note.via3way ? ' (3-way)' : note.alreadyApplied ? ' (already present)' : '';
-          console.error(`  • ${note.id} — ${note.title}${via}`);
+          console.error(`  • ${note.id} — ${note.title}${viaLabel(note)}`);
         }
         printStackSync(result.stack);
         console.error(`Nothing of ${result.blocked.id} was left in the working tree.`);

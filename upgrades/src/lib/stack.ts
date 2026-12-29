@@ -211,13 +211,17 @@ function alignOverrides(
       overrides[key] = decision.to;
       plan.changes.push({ manifest, field, name: key, from: specifier, to: decision.to });
       changed = true;
-    } else if (decision.kind === 'excepted') {
-      plan.excepted.push({ manifest: `${manifest} ${field}`, name: key, specifier, reason: decision.reason });
-    } else if (decision.kind === 'skip') {
-      plan.overridesSkipped.push({ manifest: `${manifest} ${field}`, name: key, specifier, reason: decision.reason });
+    } else {
+      noteLeftAlone(plan, decision, `${manifest} ${field}`, key, specifier);
     }
   }
   return changed;
+}
+
+/** Record an override that was excepted or skipped (an aligned or unrelated one needs nothing). */
+function noteLeftAlone(plan: StackPlan, decision: OverrideDecision, where: string, name: string, specifier: string): void {
+  if (decision.kind === 'excepted') plan.excepted.push({ manifest: where, name, specifier, reason: decision.reason });
+  if (decision.kind === 'skip') plan.overridesSkipped.push({ manifest: where, name, specifier, reason: decision.reason });
 }
 
 /** The root package.json's override maps, by field. */
@@ -242,34 +246,36 @@ function planWorkspaceOverrides(
 ): void {
   const file = 'pnpm-workspace.yaml';
   const absolute = join(projectDir, file);
-  if (!existsSync(absolute) || lstatSync(absolute).isSymbolicLink()) return;
-  let doc;
-  try {
-    doc = parseDocument(readFileSync(absolute, 'utf8'));
-  } catch {
-    return;
-  }
-  if (doc.errors.length) return;
-  const overrides = doc.get('overrides', true);
-  if (!isMap(overrides)) return;
+  const doc = readWorkspaceYaml(absolute);
+  const overrides = doc?.get('overrides', true);
+  if (!doc || !isMap(overrides)) return;
   let changed = false;
   for (const pair of overrides.items) {
-    const key = isScalar(pair.key) ? String(pair.key.value) : undefined;
-    if (key == null) continue;
+    if (!isScalar(pair.key)) continue;
+    const key = String(pair.key.value);
     const value = isScalar(pair.value) ? pair.value.value : pair.value;
     const decision = decideOverride(key, value, stack, exceptions);
-    const specifier = typeof value === 'string' ? value : String(value);
+    const specifier = String(value);
     if (decision.kind === 'align' && isScalar(pair.value)) {
       pair.value.value = decision.to;
       plan.changes.push({ manifest: file, field: 'overrides', name: key, from: specifier, to: decision.to });
       changed = true;
-    } else if (decision.kind === 'excepted') {
-      plan.excepted.push({ manifest: `${file} overrides`, name: key, specifier, reason: decision.reason });
-    } else if (decision.kind === 'skip') {
-      plan.overridesSkipped.push({ manifest: `${file} overrides`, name: key, specifier, reason: decision.reason });
+    } else {
+      noteLeftAlone(plan, decision, `${file} overrides`, key, specifier);
     }
   }
   if (changed) plan.writes.push({ path: absolute, contents: doc.toString() });
+}
+
+/** pnpm-workspace.yaml as an editable document, or null when absent, linked or not valid YAML. */
+function readWorkspaceYaml(absolute: string): ReturnType<typeof parseDocument> | null {
+  if (!existsSync(absolute) || lstatSync(absolute).isSymbolicLink()) return null;
+  try {
+    const doc = parseDocument(readFileSync(absolute, 'utf8'));
+    return doc.errors.length ? null : doc;
+  } catch {
+    return null;
+  }
 }
 
 /** Work out what aligning the project with `stack` would write, without writing anything. */
