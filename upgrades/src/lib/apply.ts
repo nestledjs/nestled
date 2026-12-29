@@ -967,28 +967,33 @@ export function applyRun(projectDir: string, options: ApplyOptions = {}): ApplyR
         const chunk = fromHead.slice(i, i + 100);
         if (git(root, [...NO_HOOKS, '--literal-pathspecs', 'checkout', head, '--', ...chunk]).status !== 0) return false;
       }
-      const rest = paths.filter((path) => !inHead.has(path));
-      const indexed = new Set(
-        rest.length ? git(root, ['--literal-pathspecs', 'ls-files', '-z', '--', ...rest]).stdout.split('\0') : [],
-      );
-      const staged = rest.filter((path) => indexed.has(path));
-      if (staged.length && git(root, ['--literal-pathspecs', 'rm', '--cached', '-f', '-q', '--', ...staged]).status !== 0) {
-        return false;
-      }
-      for (const path of rest) {
-        if (atStart.has(path)) {
-          // Tracked at the start but not in `head`: an earlier note deleted it, and that stays.
-          const stat = lstatSync(join(root, path), { throwIfNoEntry: false });
-          if (stat && !stat.isDirectory()) rmSync(join(root, path), { force: true });
-        } else {
-          // New since the start, from this note: back to its pre-run state (absent, or the user's ignored file).
-          changes.restore([path]);
-        }
-      }
-      return true;
+      return clearPathsNotIn(paths.filter((path) => !inHead.has(path)), atStart);
     } catch {
       return false;
     }
+  }
+  /**
+   * Paths the kept commit does not have: unstage them, then delete one an earlier note deleted
+   * (tracked at the start, in `atStart`), and put any other back to its pre-run state (absent, or the
+   * user's ignored file).
+   */
+  function clearPathsNotIn(rest: string[], atStart: Set<string>): boolean {
+    const indexed = new Set(
+      rest.length ? git(root, ['--literal-pathspecs', 'ls-files', '-z', '--', ...rest]).stdout.split('\0') : [],
+    );
+    const staged = rest.filter((path) => indexed.has(path));
+    if (staged.length && git(root, ['--literal-pathspecs', 'rm', '--cached', '-f', '-q', '--', ...staged]).status !== 0) {
+      return false;
+    }
+    for (const path of rest) {
+      if (!atStart.has(path)) {
+        changes.restore([path]);
+        continue;
+      }
+      const stat = lstatSync(join(root, path), { throwIfNoEntry: false });
+      if (stat && !stat.isDirectory()) rmSync(join(root, path), { force: true });
+    }
+    return true;
   }
   let blocked: BlockedInfo | null = null;
   /**
