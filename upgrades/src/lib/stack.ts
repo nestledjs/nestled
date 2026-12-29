@@ -350,8 +350,34 @@ function stackFieldsOf(pkg: JsonObject): readonly StackDepField[] {
 /** The version a plain specifier names: `1.2.3`, `^1.2.3`, `~1.2.3`, `=1.2.3`; undefined for any other range. */
 export function specifierVersion(specifier: unknown): string | undefined {
   if (typeof specifier !== 'string') return undefined;
-  const match = /^\s*(?:[\^~]|=)?\s*v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?\s*$/.exec(specifier);
+  const match = /^[\^~=]?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?$/.exec(specifier.trim());
   return match?.[1];
+}
+
+/** -1, 0 or 1, as `a` sorts before, with or after `b`. */
+function sign(a: number | string, b: number | string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+/** Precedence of one prerelease identifier pair: numeric ones numerically, and below alphanumeric ones. */
+function compareIdentifiers(p: string, q: string): number {
+  const pn = /^\d+$/.test(p);
+  const qn = /^\d+$/.test(q);
+  if (pn && qn) return sign(Number(p), Number(q));
+  if (pn !== qn) return pn ? -1 : 1;
+  return sign(p, q);
+}
+
+/** Precedence of two prerelease tags (identifier lists); no tag at all sorts after any tag. */
+function comparePrerelease(x: string[], y: string[]): number {
+  if (!x.length || !y.length) return sign(y.length, x.length);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    if (x[i] === undefined || y[i] === undefined) return x[i] === undefined ? -1 : 1;
+    const order = compareIdentifiers(x[i], y[i]);
+    if (order) return order;
+  }
+  return 0;
 }
 
 /** Semver precedence of two exact versions (build metadata ignored): -1, 0 or 1. */
@@ -363,21 +389,10 @@ export function compareVersions(a: string, b: string): number {
   const x = split(a);
   const y = split(b);
   for (let i = 0; i < 3; i++) {
-    if ((x.core[i] ?? 0) !== (y.core[i] ?? 0)) return (x.core[i] ?? 0) < (y.core[i] ?? 0) ? -1 : 1;
+    const order = sign(x.core[i] ?? 0, y.core[i] ?? 0);
+    if (order) return order;
   }
-  if (!x.pre.length || !y.pre.length) return x.pre.length === y.pre.length ? 0 : x.pre.length ? -1 : 1;
-  for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
-    const p = x.pre[i];
-    const q = y.pre[i];
-    if (p === undefined || q === undefined) return p === undefined ? -1 : 1;
-    if (p === q) continue;
-    const pn = /^\d+$/.test(p);
-    const qn = /^\d+$/.test(q);
-    if (pn && qn) return Number(p) < Number(q) ? -1 : 1;
-    if (pn !== qn) return pn ? -1 : 1;
-    return p < q ? -1 : 1;
-  }
-  return 0;
+  return comparePrerelease(x.pre, y.pre);
 }
 
 /**
@@ -695,7 +710,8 @@ function overrideDrift(
   for (const [name, value] of overrides) {
     const decision = decideOverride(name, value, stack, exceptions);
     if (decision.kind !== 'align' && decision.kind !== 'aligned') continue;
-    entries.push({ manifest: where, field, name, declared: String(value), expected: stack[name], drift: decision.kind === 'align' });
+    const declared = typeof value === 'string' ? value : JSON.stringify(value);
+    entries.push({ manifest: where, field, name, declared, expected: stack[name], drift: decision.kind === 'align' });
   }
   return entries;
 }

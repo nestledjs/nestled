@@ -435,7 +435,9 @@ function stackSkipReason(projectDir: string, options: ApplyOptions): string | nu
 /** The trailer lines `.nestled/config.yaml` asks every tool-made commit to carry. */
 export function commitTrailersFrom(config: SiteConfig): string[] {
   const raw = config.commitTrailers;
-  const list = typeof raw === 'string' ? [raw] : Array.isArray(raw) ? raw : [];
+  let list: unknown[] = [];
+  if (typeof raw === 'string') list = [raw];
+  else if (Array.isArray(raw)) list = raw;
   return list.filter((line): line is string => typeof line === 'string').map((line) => line.trim()).filter(Boolean);
 }
 
