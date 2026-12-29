@@ -462,7 +462,7 @@ describe('applyRun --allow-dirty', () => {
     expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('completely different\n');
   });
 
-  it('rolls back earlier notes of the run but not the user’s edits, tracked or untracked', () => {
+  it('keeps earlier notes of the run, takes out the failed note, and keeps the user’s edits, tracked or untracked', () => {
     writeFileSync(join(feedDir, 'patches', 'good.diff'), makeDiff('hello.txt', 'hello world\n'), 'utf8');
     // note-2 creates a file and edits hello.txt against content it will not find
     writeFileSync(join(repo, 'added.txt'), 'from the template\n', 'utf8');
@@ -484,10 +484,17 @@ describe('applyRun --allow-dirty', () => {
 
     expect(result.status).toBe('blocked');
     expect(result.blocked?.id).toBe('note-2');
-    // the run's own work is gone: note-1's commit and change, note-2's partial state
-    expect(git(repo, ['rev-parse', 'HEAD']).trim()).toBe(start);
-    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello\n');
+    expect(result.blocked?.needsAdaptation).toBe(true);
+    expect(result.blocked?.keptEarlier).toBe(true);
+    // note-1 applied cleanly and is kept: committed and recorded
+    expect(result.applied.map((note) => note.id)).toEqual(['note-1']);
+    expect(git(repo, ['rev-list', '--count', `${start}..HEAD`]).trim()).toBe('1');
+    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello world\n');
+    expect(readUpgradeLog(repo).upgrades['note-1']).toBe('applied');
+    // note-2's partial state is gone, and it stays pending
     expect(existsSync(join(repo, 'added.txt'))).toBe(false);
+    expect(status('hello.txt')).toBe('');
+    expect(readUpgradeLog(repo).upgrades['note-2']).toBeUndefined();
     // the user's work is exactly as it was, and still uncommitted
     expect(readFileSync(join(repo, 'docs', 'notes.md'), 'utf8')).toBe(NOTES + USER_EDIT);
     expect(status('docs/notes.md')).toBe('M docs/notes.md');
@@ -1527,7 +1534,7 @@ describe('applyRun on a clean tree', () => {
     expect(readFileSync(join(repo, '.gitignore'), 'utf8')).toBe('draft.md\n');
   });
 
-  it('still rolls back every change of a failed multi-note run', () => {
+  it('keeps the notes before the one that fails, leaving nothing of that one behind', () => {
     writeFileSync(join(feedDir, 'patches', 'good.diff'), makeDiff('hello.txt', 'hello world\n'), 'utf8');
     writeFileSync(join(repo, 'added.txt'), 'new\n', 'utf8');
     git(repo, ['add', '-N', 'added.txt']);
@@ -1565,9 +1572,13 @@ describe('applyRun on a clean tree', () => {
 
     expect(result.status).toBe('blocked');
     expect(result.blocked?.id).toBe('note-3');
-    expect(git(repo, ['rev-parse', 'HEAD']).trim()).toBe(start);
-    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello\n');
-    expect(existsSync(join(repo, 'added.txt'))).toBe(false);
+    expect(result.blocked?.keptEarlier).toBe(true);
+    expect(result.applied.map((note) => note.id)).toEqual(['note-1', 'note-2']);
+    expect(git(repo, ['rev-list', '--count', `${start}..HEAD`]).trim()).toBe('2');
+    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello world\n');
+    expect(readFileSync(join(repo, 'added.txt'), 'utf8')).toBe('new\n');
+    const ledger = readUpgradeLog(repo).upgrades;
+    expect([ledger['note-1'], ledger['note-2'], ledger['note-3']]).toEqual(['applied', 'applied', undefined]);
     const dirty = git(repo, ['status', '--porcelain'])
       .split('\n')
       .filter((line) => line.trim() && !line.includes('.nestled/'));

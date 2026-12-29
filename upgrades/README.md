@@ -94,12 +94,19 @@ usually your own PR branch. It's the step that moves `baselineRelease` and
   applied when it's pending, but `apply` never marks it terminal. Set its
   outcome yourself, or the baseline stays below its release.
 - **It never writes `blocked`.** If a note's patch doesn't apply cleanly, a
-  package bump fails, verification fails, or the note touches a forked area, the
-  run is rolled back and the note is reported as *needing adaptation*. It stays
+  package bump fails, or the note touches a forked area, the run stops there and
+  the note is reported as *needing adaptation*, with a non-zero exit. It stays
   pending in the ledger and is offered again on the next run. Adapt it by intent,
   then record the outcome yourself: `adapted`, `skipped`, `superseded`,
   `not-applicable`, or `blocked` if it really can't go in. A note you've recorded
   as `blocked` is never re-attempted.
+- **It keeps what applied cleanly (0.6.0).** When a run stops at a note needing
+  adaptation, the notes before it stay committed, the stack sync for the release
+  the baseline ends on still runs, and both are verified and recorded. Nothing of
+  the stopped note is left in the working tree: every path it touched goes back
+  to how the last kept commit has it. If that can't be done completely (a step
+  committed, or left other changes behind), or verification fails, the whole run
+  is rolled back as before. No PR is opened for a run that stopped.
 - **It advances the baseline as far as it can.** On every run that gets past the
   up-front refusals above, including one that stops at a note needing
   adaptation, the baseline moves past each release whose notes all have a
@@ -137,12 +144,21 @@ nothing was pending, the release it was already on.
   and `packages/*` one level down, every `dependencies`, `devDependencies` and
   `peerDependencies` entry naming a stack package is set to the stack's exact
   version. A package the project doesn't declare is never added.
+- **Overrides (0.6.0).** A root override of a stack package that holds an exact
+  version is set to the stack version too: `pnpm.overrides`, `overrides` and
+  `resolutions` in the root `package.json`, and `overrides:` in
+  `pnpm-workspace.yaml`. Otherwise the override would keep every install on the
+  old version. An override is never added. Overrides with a selector key
+  (`foo>react`, `react@<19`), or a value that isn't an exact version (a range,
+  an `npm:` alias, a `$` reference, a nested object), are left alone and listed
+  in the output. So is an override of a package with any exception, since an
+  override applies to the whole install.
 - **Left alone:** `workspace:`, `link:` and `file:` specifiers (and other
-  non-registry ones: `catalog:`, `npm:` aliases, git and URL sources),
-  `pnpm.overrides`, `overrides` and `resolutions`, and anything covered by an
-  exception.
-- **Only when something changed:** the install runs (`pnpm install`, updating
-  the lockfile), the change is committed as `Sync Nestled stack to release <id>`
+  non-registry ones: `catalog:`, `npm:` aliases, git and URL sources), and
+  anything covered by an exception.
+- **Only when something changed:** the install runs (`pnpm install
+  --no-frozen-lockfile`, so it also works under `CI=true`), updating the
+  lockfile, and the change is committed as `Sync Nestled stack to release <id>`
   on the current branch, and the same verification as a package-release note
   runs. A failed install or verification rolls the whole run back, like any
   other step. Success is recorded in `.nestled/upgrade-log.yaml`:
@@ -155,8 +171,14 @@ nothing was pending, the release it was already on.
       - react@^19.0.0→19.3.0
   ```
 
-- When the project is already aligned, nothing is written, installed, verified
-  or committed. When nothing was pending and the tree is dirty (without
+- **`.nestled/stack.yaml` (0.6.0).** Once the project is aligned, whether this
+  run synced it or it already was, `apply` writes that release's stack to
+  `.nestled/stack.yaml`, in the same format as the template's
+  `.nestled-updates/stack.yaml` (`schemaVersion: 1` and a `packages` map). The
+  template's `check-stack` reads it to hold the project to the stack. Like the
+  ledger it is left uncommitted: commit the two together.
+- When the project is already aligned, nothing is installed, verified or
+  committed. When nothing was pending and the tree is dirty (without
   `--allow-dirty`), HEAD is detached, or a git operation is in progress, `apply`
   reports the changes it would make instead of failing.
 - A release with no `stack` (every release published before 0.5.0) means no
@@ -217,7 +239,9 @@ nestled-update init --remote <template-git-url> --ref develop --channel stable
   `init` / `check` / `status`.
 - **Phase 2** — real `apply`: git-fetch feed transport, optional upgrade branch (`--branch`), 3-way
   patch application, `package-release` version bumps, verification gating with
-  clean rollback on failure, baseline advancement, and optional `--pr`.
+  clean rollback on failure, baseline advancement, and optional `--pr`. A note's
+  `actionlint` verification is skipped, with a warning, when `actionlint` isn't
+  installed.
 
 Still to come (producer side, in the private repo): the `publish` /
 `promote-release` / `baseline-fleet` commands that write releases into the

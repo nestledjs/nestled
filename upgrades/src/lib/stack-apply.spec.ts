@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { applyRun } from './apply';
 import { initBaseline, readUpgradeLog, writeUpgradeLog } from './baseline';
 import { run } from './cli';
+import { parse } from 'yaml';
 
 function git(cwd: string, args: string[]): string {
   const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
@@ -17,6 +18,7 @@ let repo: string;
 let feedDir: string;
 let binDir: string;
 let savedPath: string | undefined;
+let savedCI: string | undefined;
 /** Outside the repo: one line per `pnpm install`, and per verification run. */
 let installLog: string;
 let verifyLog: string;
@@ -74,6 +76,30 @@ function patchNote(id: string, file: string, contents: string, review?: string):
   ];
 }
 
+/** A code-patch note whose patch cannot apply: its context names a line hello.txt does not have. */
+function badNote(id: string, file: string): string[] {
+  writeFileSync(join(repo, 'hello.txt'), 'hello world\n', 'utf8');
+  const diff = git(repo, ['diff', '--', 'hello.txt']).replace(/^index .*\n/m, '').replace('-hello', '-not what is there').replace('+hello world', '+from the template');
+  git(repo, ['checkout', '--', 'hello.txt']);
+  writeFileSync(join(feedDir, 'patches', file), diff, 'utf8');
+  return [`      - id: ${id}`, `        title: Note ${id}`, '        delivery: code-patch', `        patch: patches/${file}`];
+}
+
+/** A package-release note raising `name` to `version`; `npm view` is stubbed to find it published. */
+function packageNote(id: string, name: string, version: string): string[] {
+  writeFileSync(join(binDir, 'npm'), `#!/bin/sh\nif [ "$1" = "view" ]; then echo '"${version}"'; exit 0; fi\nexit 0\n`, {
+    mode: 0o755,
+  });
+  return [
+    `      - id: ${id}`,
+    `        title: Note ${id}`,
+    '        delivery: package-release',
+    '        packageReleases:',
+    `          - name: "${name}"`,
+    `            targetVersion: "${version}"`,
+  ];
+}
+
 const STACK = { react: '19.3.0', 'react-dom': '19.3.0' };
 
 beforeEach(() => {
@@ -91,6 +117,9 @@ beforeEach(() => {
       '#!/bin/sh',
       'if [ "$1" = "install" ]; then',
       `  echo install >> "${installLog}"`,
+      // As pnpm does: under CI the lockfile is frozen unless the install says otherwise.
+      '  if [ "$CI" = "true" ] && [ "$2" != "--no-frozen-lockfile" ]; then echo "ERR_PNPM_OUTDATED_LOCKFILE" >&2; exit 1; fi',
+      '  if [ -n "$COMMIT_ON_INSTALL" ]; then echo stray > stray.txt; git add stray.txt; git commit -qm stray; fi',
       '  if [ -n "$FAIL_INSTALL" ]; then echo "install exploded" >&2; exit 1; fi',
       '  echo "# installed" >> pnpm-lock.yaml',
       '  exit 0',
@@ -103,6 +132,9 @@ beforeEach(() => {
   savedPath = process.env.PATH;
   process.env.PATH = `${binDir}:${savedPath}`;
   delete process.env.FAIL_INSTALL;
+  delete process.env.COMMIT_ON_INSTALL;
+  savedCI = process.env.CI;
+  delete process.env.CI;
 
   git(repo, ['init', '-q']);
   git(repo, ['config', 'user.email', 'test@example.com']);
@@ -120,7 +152,10 @@ beforeEach(() => {
 
 afterEach(() => {
   process.env.PATH = savedPath;
+  if (savedCI === undefined) delete process.env.CI;
+  else process.env.CI = savedCI;
   delete process.env.FAIL_INSTALL;
+  delete process.env.COMMIT_ON_INSTALL;
   vi.restoreAllMocks();
   for (const path of [repo, feedDir, binDir]) rmSync(path, { recursive: true, force: true });
 });
@@ -138,6 +173,7 @@ describe('apply: stack sync', () => {
     expect(result.stack).toEqual({
       release: '2026.02.0',
       changed: ['react@^19.0.0→19.3.0', 'react-dom@^19.0.0→19.3.0'],
+      stackFile: '.nestled/stack.yaml',
     });
     expect(readPkg('package.json').dependencies).toEqual({ react: '19.3.0', lodash: '^4.17.0' });
     expect(readPkg('apps/web/package.json').dependencies).toEqual({ 'react-dom': '19.3.0' });
@@ -171,11 +207,13 @@ describe('apply: stack sync', () => {
     const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
 
     expect(result.status).toBe('up-to-date');
-    expect(result.stack).toEqual({ release: '2026.02.0', changed: [] });
+    expect(result.stack).toEqual({ release: '2026.02.0', changed: [], stackFile: '.nestled/stack.yaml' });
     expect(count(installLog)).toBe(0);
     expect(count(verifyLog)).toBe(0);
     expect(git(repo, ['rev-parse', 'HEAD'])).toBe(head);
     expect(readFileSync(join(repo, '.nestled', 'upgrade-log.yaml'), 'utf8')).toBe(ledger);
+    // the stack file is the only thing written, for the template's check-stack to read
+    expect(parse(readFileSync(join(repo, '.nestled', 'stack.yaml'), 'utf8'))).toEqual({ schemaVersion: 1, packages: STACK });
   });
 
   it('still works with a manifest whose releases carry no stack', () => {
@@ -305,6 +343,228 @@ describe('apply: stack sync', () => {
     expect(readPkg('package.json').dependencies.react).toBe('^19.0.0');
     expect(readFileSync(join(repo, 'pnpm-lock.yaml'), 'utf8')).toBe("lockfileVersion: '9.0'\n");
     expect(readUpgradeLog(repo).stack).toBeUndefined();
+  });
+});
+
+describe('apply: overrides of stack packages', () => {
+  it('aligns an exact-version override and reports the ones it leaves alone', () => {
+    writePkg('package.json', {
+      name: 'project-a',
+      dependencies: { react: '^19.0.0' },
+      pnpm: { overrides: { react: '19.0.0', 'react-dom': '^19.0.0', 'foo>react': '18.2.0', lodash: '4.17.21' } },
+    });
+    initBaseline(repo, { at: '2026.02.0' });
+    commitAll('overrides');
+    writeFeed('2026.02.0', [{ id: '2026.02.0', stack: STACK }]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    expect(result.status).toBe('applied');
+    expect(readPkg('package.json').pnpm.overrides).toEqual({
+      react: '19.3.0',
+      'react-dom': '^19.0.0',
+      'foo>react': '18.2.0',
+      lodash: '4.17.21',
+    });
+    expect(result.stack?.changed).toEqual(['react@^19.0.0→19.3.0', 'react@19.0.0→19.3.0', 'react-dom@^19.0.0→19.3.0']);
+    expect(result.stack?.overridesSkipped).toEqual([
+      'package.json pnpm.overrides react-dom (^19.0.0): the value is not an exact version; left alone',
+      'package.json pnpm.overrides foo>react (18.2.0): the key has a selector; left alone',
+    ]);
+  });
+
+  it('aligns an override even when no dependency field changes', () => {
+    writePkg('package.json', { name: 'project-a', dependencies: { react: '19.3.0' }, overrides: { react: '19.0.0' } });
+    writePkg('apps/web/package.json', { name: 'web', dependencies: { 'react-dom': '19.3.0' } });
+    initBaseline(repo, { at: '2026.02.0' });
+    commitAll('npm overrides');
+    writeFeed('2026.02.0', [{ id: '2026.02.0', stack: STACK }]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    expect(result.stack?.changed).toEqual(['react@19.0.0→19.3.0']);
+    expect(readPkg('package.json').overrides).toEqual({ react: '19.3.0' });
+    expect(count(installLog)).toBe(1);
+  });
+});
+
+describe('apply: installs and verification', () => {
+  it('installs without a frozen lockfile under CI=true', () => {
+    initBaseline(repo, { at: '2026.02.0' });
+    commitAll('at release');
+    writeFeed('2026.02.0', [{ id: '2026.02.0', stack: STACK }]);
+    process.env.CI = 'true';
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    expect(result.status).toBe('applied');
+    expect(readPkg('package.json').dependencies.react).toBe('19.3.0');
+    expect(readFileSync(join(repo, 'pnpm-lock.yaml'), 'utf8')).toContain('# installed');
+  });
+
+  function actionlintNote(): string[] {
+    return [...patchNote('note-ci', 'ci.diff', 'hello world\n'), '        verification:', '          - actionlint .github/workflows/ci.yml'];
+  }
+
+  it('skips an actionlint verification with a warning when actionlint is not installed', () => {
+    process.env.PATH = (process.env.PATH ?? '')
+      .split(':')
+      .filter((dir) => !existsSync(join(dir, 'actionlint')))
+      .join(':');
+    writeFeed('2026.02.0', [{ id: '2026.02.0', notes: actionlintNote() }]);
+    const warnings: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => void warnings.push(args.join(' ')));
+
+    const code = run(['apply', '--project', repo, '--manifest', manifestFile()]);
+
+    expect(code).toBe(0);
+    expect(readUpgradeLog(repo).upgrades['note-ci']).toBe('applied');
+    expect(warnings.join('\n')).toMatch(/Verification skipped: actionlint \.github\/workflows\/ci\.yml: actionlint is not installed/);
+  });
+
+  it('still runs actionlint when it is installed, and fails on what it finds', () => {
+    writeFileSync(join(binDir, 'actionlint'), '#!/bin/sh\necho "ci.yml:1:1: bad" ; exit 1\n', { mode: 0o755 });
+    writeFeed('2026.02.0', [{ id: '2026.02.0', notes: actionlintNote() }]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile() });
+
+    expect(result.status).toBe('verification-failed');
+    expect(result.verification?.[0]).toMatchObject({ command: 'actionlint .github/workflows/ci.yml', status: 1 });
+    expect(result.verification?.[0].skipped).toBeUndefined();
+  });
+});
+
+describe('apply: .nestled/stack.yaml', () => {
+  it('writes the stack of the release it aligned with, in the template stack file format', () => {
+    writeFeed('2026.02.0', [{ id: '2026.02.0', stack: { '@types/react': '19.3.1', ...STACK } }]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    expect(result.stack?.stackFile).toBe('.nestled/stack.yaml');
+    const text = readFileSync(join(repo, '.nestled', 'stack.yaml'), 'utf8');
+    expect(text).toMatch(/^# The Nestled stack this project is aligned with: release 2026\.02\.0/);
+    expect(parse(text)).toEqual({ schemaVersion: 1, packages: { '@types/react': '19.3.1', ...STACK } });
+    // bookkeeping, like the ledger: left for the operator to commit
+    expect(git(repo, ['status', '--porcelain', '--', '.nestled/stack.yaml']).trim()).toBe('?? .nestled/stack.yaml');
+  });
+
+  it('is not written when the stack sync is rolled back', () => {
+    initBaseline(repo, { at: '2026.02.0' });
+    commitAll('at release');
+    writeFeed('2026.02.0', [{ id: '2026.02.0', stack: STACK }]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: ['exit 3'] });
+
+    expect(result.status).toBe('verification-failed');
+    expect(existsSync(join(repo, '.nestled', 'stack.yaml'))).toBe(false);
+  });
+});
+
+describe('apply: a note that needs adaptation', () => {
+  it('keeps the notes before it and the stack sync, records them, and exits non-zero', () => {
+    writeFeed('2026.03.0', [
+      { id: '2026.02.0', stack: STACK, notes: patchNote('note-1', 'one.diff', 'hello world\n') },
+      { id: '2026.03.0', stack: { ...STACK, react: '19.4.0' }, notes: badNote('note-2', 'two.diff') },
+    ]);
+    const start = git(repo, ['rev-parse', 'HEAD']).trim();
+    const errors: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => void errors.push(args.join(' ')));
+
+    const code = run(['apply', '--project', repo, '--manifest', manifestFile(), '--verify', `echo ran >> "${verifyLog}"`]);
+    vi.restoreAllMocks();
+
+    expect(code).toBe(1);
+    expect(errors.join('\n')).toContain('Needs adaptation: note-2');
+    expect(errors.join('\n')).toContain('Kept 1 note(s) that applied cleanly');
+    expect(git(repo, ['log', `${start}..HEAD`, '--format=%s']).trim().split('\n')).toEqual([
+      'Sync Nestled stack to release 2026.02.0',
+      'Apply Nestled upgrade note-1',
+    ]);
+    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello world\n');
+    expect(readPkg('package.json').dependencies.react).toBe('19.3.0');
+    expect(git(repo, ['status', '--porcelain', '--', ':!.nestled']).trim()).toBe('');
+    expect(count(verifyLog)).toBe(1);
+    const log = readUpgradeLog(repo);
+    expect(log.template.baselineRelease).toBe('2026.02.0');
+    expect(log.upgrades['note-1']).toBe('applied');
+    expect(log.upgrades['note-2']).toBeUndefined();
+    expect(log.stack?.release).toBe('2026.02.0');
+    expect(parse(readFileSync(join(repo, '.nestled', 'stack.yaml'), 'utf8')).packages).toEqual(STACK);
+  });
+
+  it('keeps the stack sync when the very first note needs adaptation', () => {
+    initBaseline(repo, { at: '2026.02.0' });
+    commitAll('at release');
+    writeFeed('2026.03.0', [
+      { id: '2026.02.0', stack: STACK },
+      { id: '2026.03.0', stack: STACK, notes: badNote('note-x', 'x.diff') },
+    ]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    expect(result.status).toBe('blocked');
+    expect(result.blocked).toMatchObject({ id: 'note-x', needsAdaptation: true, keptEarlier: true });
+    expect(result.applied).toEqual([]);
+    expect(result.stack?.release).toBe('2026.02.0');
+    expect(git(repo, ['log', '-1', '--format=%s']).trim()).toBe('Sync Nestled stack to release 2026.02.0');
+    expect(readUpgradeLog(repo).stack?.release).toBe('2026.02.0');
+    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello\n');
+  });
+
+  it('keeps the notes before a note in a forked area', () => {
+    writeFeed('2026.02.0', [
+      {
+        id: '2026.02.0',
+        notes: [...patchNote('note-1', 'one.diff', 'hello world\n'), ...badNote('note-f', 'f.diff'), '        area: billing'],
+      },
+    ]);
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify(), forkedAreas: ['billing'] });
+
+    expect(result.status).toBe('blocked');
+    expect(result.blocked).toMatchObject({ id: 'note-f', needsAdaptation: true, keptEarlier: true });
+    expect(result.blocked?.reason).toMatch(/forked/);
+    expect(result.applied.map((note) => note.id)).toEqual(['note-1']);
+    expect(readUpgradeLog(repo).upgrades['note-1']).toBe('applied');
+  });
+
+  it('takes out a failed package bump completely: manifests and lockfile back as the last kept commit has them', () => {
+    writeFeed('2026.02.0', [
+      { id: '2026.02.0', notes: [...patchNote('note-1', 'one.diff', 'hello world\n'), ...packageNote('note-2', 'react', '19.3.0')] },
+    ]);
+    process.env.FAIL_INSTALL = '1';
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    expect(result.status).toBe('blocked');
+    expect(result.blocked).toMatchObject({ id: 'note-2', keptEarlier: true });
+    expect(result.applied.map((note) => note.id)).toEqual(['note-1']);
+    expect(readPkg('package.json').dependencies.react).toBe('^19.0.0');
+    expect(readFileSync(join(repo, 'pnpm-lock.yaml'), 'utf8')).toBe("lockfileVersion: '9.0'\n");
+    expect(git(repo, ['status', '--porcelain', '--', ':!.nestled']).trim()).toBe('');
+  });
+
+  it('rolls the whole run back when the failed note cannot be taken out cleanly', () => {
+    writeFeed('2026.02.0', [
+      { id: '2026.02.0', notes: [...patchNote('note-1', 'one.diff', 'hello world\n'), ...packageNote('note-2', 'react', '19.3.0')] },
+    ]);
+    const start = git(repo, ['rev-parse', 'HEAD']).trim();
+    // The failing install also commits: HEAD is no longer where note-1 left it.
+    process.env.FAIL_INSTALL = '1';
+    process.env.COMMIT_ON_INSTALL = '1';
+
+    const result = applyRun(repo, { manifestFile: manifestFile(), verification: verify() });
+
+    expect(result.status).toBe('blocked');
+    expect(result.blocked?.id).toBe('note-2');
+    expect(result.blocked?.keptEarlier).toBeUndefined();
+    expect(result.applied).toEqual([]);
+    expect(git(repo, ['rev-parse', 'HEAD']).trim()).toBe(start);
+    expect(readFileSync(join(repo, 'hello.txt'), 'utf8')).toBe('hello\n');
+    expect(existsSync(join(repo, 'stray.txt'))).toBe(false);
+    expect(readUpgradeLog(repo).upgrades['note-1']).toBeUndefined();
   });
 });
 

@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.6.0
+
+`apply` now keeps the notes that applied cleanly when a later one needs adaptation, aligns
+overrides, and writes a stack file; each is a change a user will notice, hence a minor version.
+
+- **Overrides follow the stack.** The stack sync also aligns root overrides of a stack package that
+  hold an exact version: `pnpm.overrides`, `overrides` and `resolutions` in the root `package.json`,
+  and `overrides:` in `pnpm-workspace.yaml` (edited in place, comments kept). Before, such an
+  override silently kept every install on the old version. An override is never added. Selector keys
+  (`foo>react`, `react@<19`), values that are not an exact version (ranges, `npm:` aliases, `$`
+  references, nested objects), and overrides of a package with any `stackExceptions` entry (an
+  override applies to the whole install, so a path-scoped exception counts) are left alone and
+  listed in the output.
+- **Installs work under `CI=true`.** The install after a manifest change runs
+  `pnpm install --no-frozen-lockfile` (Yarn: `YARN_ENABLE_IMMUTABLE_INSTALLS=false`). pnpm's CI
+  default of a frozen lockfile refused exactly the lockfile update the install exists to make.
+- **`actionlint` is optional for verification.** A verification command that runs `actionlint` is
+  skipped, with a warning, when `actionlint` is not on PATH, instead of failing the whole apply. When
+  it is installed it runs as before.
+- **`.nestled/stack.yaml`.** Once the project is aligned with a release's stack (synced by this run,
+  or already aligned), `apply` writes that stack to `.nestled/stack.yaml`, in the template's
+  `.nestled-updates/stack.yaml` format (`schemaVersion: 1`, `packages`), for the template's
+  `check-stack` to read. Bookkeeping like the ledger: left uncommitted, commit them together.
+- **No more all-or-nothing on a note needing adaptation.** When a note's patch does not apply, its
+  package bump fails, or its area is forked, the run stops at that note, as before, but keeps the
+  notes before it: their commits stay, the stack sync for the release the baseline ends on runs, and
+  verification runs; their outcomes, the baseline and the `stack:` record are written. The stopped
+  note is taken out completely (each path it touched goes back to the last kept commit) and stays
+  pending; `apply` exits non-zero and lists what it kept. When the note cannot be taken out cleanly
+  (a step committed or left other changes), when verification fails, or when the stack sync fails,
+  the whole run is rolled back as before. No PR is opened for a run that stopped.
+
 ## 0.5.0
 
 - **Stack sync.** Feed releases can carry a `stack` (package name -> exact version, copied from the
